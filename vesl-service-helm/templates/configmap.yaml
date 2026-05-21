@@ -1,0 +1,51 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "vesl-service.fullname" . }}-config
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "vesl-service.labels" . | nindent 4 }}
+data:
+  # ── startup.sh — rendered from configs/startup.sh at helm time ──────────────
+  startup.sh: |
+{{ .Files.Get "configs/startup.sh" | indent 4 }}
+
+  # ── PLACEHOLDER env vars — overwritten at runtime by startup.sh ─────────────
+  # These are injected into the container via envFrom: configMapRef.
+  # startup.sh fetches real values from Consul and exports them,
+  # overwriting these placeholders before node starts.
+
+  # NATS
+  NATS_SERVER:                {{ .Values.nats.server | quote }}
+  NATS_ACD_SUBJECT_REQ:       {{ .Values.nats.subjects.acdReq | quote }}
+  NATS_ACD_SUBJECT_RES:       {{ .Values.nats.subjects.acdRes | quote }}
+  NATS_IVR_CALL_RT:           {{ .Values.nats.subjects.ivrCallRt | quote }}
+  NATS_QUEUE_CALL_RT:         {{ .Values.nats.subjects.queueCallRt | quote }}
+  NATS_IVR_CDR_DATA:          {{ .Values.nats.subjects.ivrCdrData | quote }}
+  NATS_QUEUE_CDR_DATA:        {{ .Values.nats.subjects.queueCdrData | quote }}
+  NATS_RETRY_LIMIT:           {{ .Values.nats.retryLimit | quote }}
+  NATS_RETRY_DELAY_SEC:       {{ .Values.nats.retryDelaySec | quote }}
+  NATS_CONNECT_TIMEOUT_MS:    {{ .Values.nats.connectTimeoutMs | quote }}
+
+  # FreeSWITCH
+  FREESWITCH_CLIENT_HOST:     {{ .Values.freeswitch.host | quote }}
+  FREESWITCH_CLIENT_PORT:     {{ .Values.freeswitch.port | quote }}
+
+  # ESL Outbound
+  ESL_OUTBOUND_HOST:          {{ .Values.esl.host | quote }}
+  ESL_OUTBOUND_PORT:          {{ .Values.esl.port | quote }}
+
+  # Routing
+  ROUTING_API_URL:            {{ .Values.routing.apiUrl | quote }}
+
+  # Codecs
+  AUDIO_CODEC_STRING:         {{ .Values.codecs.audio | quote }}
+  VIDEO_CODEC_STRING:         {{ .Values.codecs.video | quote }}
+
+  # Recording
+  RECORDING_BASE_PATH:                 {{ .Values.recording.basePath | quote }}
+  RECORDING_FORMAT:                    {{ .Values.recording.format | quote }}
+  RECORDING_FILENAME_PREFIX:           {{ .Values.recording.prefix | quote }}
+  RECORDING_FILENAME_INCLUDECALLER:    {{ .Values.recording.includeCaller | quote }}
+  RECORDING_FILENAME_INCLUDEAGENT:     {{ .Values.recording.includeAgent | quote }}
+  RECORDING_FILENAME_INCLUDETIMESTAMP: {{ .Values.recording.includeTimestamp | quote }}

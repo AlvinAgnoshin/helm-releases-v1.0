@@ -1,0 +1,60 @@
+## Kamctl configuration file
+
+# Database engine (MYSQL, PGSQL, ORACLE, DB_BERKELEY, DBTEXT)
+DBENGINE=MYSQL
+
+# Database host - UPDATED IP
+DBHOST="192.168.9.95"
+
+# Database port
+DBPORT="3306"
+
+# Database name
+DBNAME="kamailio"
+
+# Database read/write user
+DBRWUSER="root"
+
+# Password for database read/write user
+DBRWPW="root"
+
+# Database read only user
+DBROUSER="root"
+
+# Password for database read only user  
+DBROPW="root"
+
+# Database super user (for database creation)
+DBROOTUSER="root"
+
+# Password for database super user
+DBROOTPW="root"
+
+# Database charset (default is latin1)
+CHARSET="utf8"
+
+# Path to kamctl
+KAMCTL="/usr/sbin/kamctl"
+
+# Path to kamailio
+KAMAILIO="/usr/sbin/kamailio"
+
+# SIP domain
+# SIP_DOMAIN=mydomain.com
+
+# Verify alias existence before removal
+VERIFY_ACL=yes
+
+# ACL name verification
+VERIFY_DOMAIN=yes
+
+# Subscriber deletion verification  
+VERIFY_USER=yes
+
+# Verbose flag
+VERBOSE=0
+
+# Create database tables
+# INSTALL_EXTRA_TABLES=yes
+# INSTALL_PRESENCE_TABLES=yes
+# INSTALL_DBUID_TABLES=yes

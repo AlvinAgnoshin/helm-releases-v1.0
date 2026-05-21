@@ -1,0 +1,228 @@
+# ============================================================
+# NATS JetStream Helm Chart — Default Values
+# Combined: cert-manager TLS + Consul Service Registration
+# ============================================================
+# Environment-specific overrides go in values-<env>.yaml
+# ============================================================
+
+# Kubernetes namespace
+namespace: nats-prod
+
+replicaCount: 1
+
+nameOverride: ""
+fullnameOverride: ""
+
+# ─── NATS Server Image ────────────────────────────────────────
+image:
+  repository: nats
+  tag: "2.10-alpine"
+  pullPolicy: IfNotPresent
+
+# ─── TLS (cert-manager) ───────────────────────────────────────
+# Prerequisites — apply once before helm install:
+#   kubectl apply -f nats-cert-manager-resources.yaml
+tls:
+  enabled: false
+  # Secret created by cert-manager for client connections (port 4222)
+  secretName: nats-tls-hv-secret
+  verify: false
+  ca:   "ca.crt"
+  cert: "tls.crt"
+  key:  "tls.key"
+  # Separate cert-manager secret for cluster routing (port 6222)
+  routeSecretName: nats-route-tls-secret
+  routeCert: "tls.crt"
+  routeKey:  "tls.key"
+  routeCa:   "ca.crt"
+  reloader:
+    # Stakater Reloader — restart pods when cert-manager renews secrets
+    enabled: false
+
+# ─── Consul Service Registration ──────────────────────────────
+# CRITICAL: serviceAccountName MUST equal serviceName
+# Consul Connect enforces: "service account name X doesn't match annotation service name Y"
+consul:
+  enabled: false
+  url: "https://consul-server.consul.svc.cluster.local:8501"
+  token: ""
+  # Consul catalog service name — also used as the ServiceAccount name
+  serviceName: "nats-service"
+  # MUST exactly equal serviceName
+  serviceAccountName: "nats-service"
+  zone: "ZONE-1"
+  # List of Consul agent pod IPs for direct HTTP registration
+  # Get pod IPs: kubectl get pods -n consul -o wide
+  agentPodIPs:
+    - "10.244.13.112"
+    - "10.244.13.80"
+    - "10.244.13.84"
+
+# ─── Multus / MacVLAN ─────────────────────────────────────────
+macvlan:
+  enabled: false
+  # NetworkAttachmentDefinition name (applied via macvlan-nats.yaml)
+  networkName: "macvlan-nats-81-82"
+  ipAddresses: []
+
+# ─── NATS Core Configuration ──────────────────────────────────
+nats:
+  ports:
+    client: 4222
+    monitoring: 8222
+    cluster: 6222
+    websocket: 8080
+
+  cluster:
+    name: "nats-cluster"
+    # Peer IPs for cluster routing — use macvlan IPs when Multus is enabled
+    routes: []
+
+  jetstream:
+    enabled: true
+    maxMemoryStore: "512Mi"
+    maxFileStore: "10Gi"
+    domain: "nats-cluster"
+
+  websocket:
+    enabled: false
+    port: 8080
+    noTLS: false
+    compression: true
+
+  accounts:
+    system:
+      user: "sys"
+      password: "changeme"
+    app:
+      user: "app"
+      password: "changeme"
+
+  limits:
+    maxConnections: 65536
+    maxControlLine: 4096
+    maxPayload: 1048576
+    maxPending: 67108864
+    writeDeadline: "10s"
+
+  logging:
+    debug: false
+    trace: false
+    logtime: true
+
+  lameDuck:
+    duration: "30s"
+    gracePeriod: "10s"
+
+# ─── Resource Limits ──────────────────────────────────────────
+resources:
+  requests:
+    cpu: 200m
+    memory: 512Mi
+  limits:
+    cpu: 2
+    memory: 2Gi
+
+# ─── Persistent Storage ───────────────────────────────────────
+persistence:
+  enabled: true
+  storageClass: ""
+  size: 10Gi
+  accessMode: ReadWriteOnce
+
+# ─── Security Context ─────────────────────────────────────────
+securityContext:
+  fsGroup: 1000
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroupChangePolicy: "OnRootMismatch"
+
+# ─── NATS Box (debug/admin client) ────────────────────────────
+natsBox:
+  enabled: true
+  image:
+    repository: natsio/nats-box
+    tag: "0.14.1"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+# ─── Config Reloader ──────────────────────────────────────────
+reloader:
+  image:
+    repository: natsio/nats-server-config-reloader
+    tag: "0.14.2"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      cpu: 50m
+      memory: 64Mi
+
+# ─── Prometheus Metrics Exporter ──────────────────────────────
+metrics:
+  enabled: false
+  image:
+    repository: natsio/prometheus-nats-exporter
+    tag: "0.15.0"
+    pullPolicy: IfNotPresent
+  port: 7777
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
+
+# ─── Service ──────────────────────────────────────────────────
+service:
+  type: ClusterIP
+  headless:
+    enabled: true
+
+# ─── Pod Disruption Budget ────────────────────────────────────
+podDisruptionBudget:
+  enabled: false
+  maxUnavailable: 1
+
+# ─── Scheduling ───────────────────────────────────────────────
+affinity: {}
+nodeSelector: {}
+tolerations: []
+
+# ─── Health Checks ────────────────────────────────────────────
+healthChecks:
+  startup:
+    enabled: false
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    successThreshold: 1
+    failureThreshold: 90
+  liveness:
+    enabled: false
+    initialDelaySeconds: 10
+    periodSeconds: 30
+    timeoutSeconds: 5
+    successThreshold: 1
+    failureThreshold: 3
+  readiness:
+    enabled: false
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    successThreshold: 1
+    failureThreshold: 3
+
+# ─── Misc ─────────────────────────────────────────────────────
+labels: {}
+podAnnotations: {}
+terminationGracePeriodSeconds: 60

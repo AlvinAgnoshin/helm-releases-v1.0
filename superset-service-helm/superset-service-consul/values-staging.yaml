@@ -1,0 +1,124 @@
+# ==============================================================================
+#  Apache Superset — values-staging.yaml
+#  Image: apache/superset:4.1.2 (official)
+# ==============================================================================
+
+namespace: observability
+
+replicaCount: 1
+
+image:
+  repository: apache/superset
+  tag: "6.0.0"
+  pullPolicy: IfNotPresent
+
+# No imagePullSecrets needed — apache/superset is a public Docker Hub image
+
+nameOverride: ""
+fullnameOverride: "superset-service"
+
+service:
+  type: ClusterIP
+  port: 8088
+
+consul:
+  enabled: true
+  url:   "https://consul-server.consul.svc.cluster.local:8501"
+  token: "693c91b6-88d9-87b2-3331-e6025c8f2cb8"
+
+  connectInject: true
+
+  serviceName: "superset-service"
+  serviceAccountName: "superset-service"
+  zone: "ZONE-1"
+
+  excludeInboundPorts:  "8088"
+  excludeOutboundPorts: "8088"
+
+multus:
+  enabled: true
+  networkAttachmentDefinition: "macvlan-superset-service"
+
+dnsPolicy: ClusterFirst
+
+initContainers:
+  fixRouting:
+    image: alpine:3.19
+    imagePullPolicy: IfNotPresent
+
+# ---------------------------------------------------------------------------
+# Superset runtime configuration
+# All values here are passed as env vars into the container.
+# Secrets (SECRET_KEY, DB password, etc.) should be moved to a K8s Secret
+# and referenced via secretKeyRef in production.
+# ---------------------------------------------------------------------------
+superset:
+  # A strong random secret key — CHANGE THIS before going to production
+  secretKey: "QWWDeJK0oDCuf/cNBCsilLMZ5mx2nqfw6KzSeCY6yQb3FC4CdpQCucYn"
+
+  # Superset admin user created on first boot via superset-init
+  adminUser:
+    username: admin
+    password: "admin"
+    firstName: Admin
+    lastName: User
+    email: admin@superset.local
+
+  # SQLAlchemy metadata DB — defaults to SQLite (fine for staging/single-node)
+  # For production use PostgreSQL:
+  #   postgresql+psycopg2://superset:password@postgres-host:5432/superset
+  sqlalchemyDatabaseUri: "sqlite:////var/lib/superset/superset.db"
+
+  # Async query / Celery broker — set to a real Redis URL for async queries
+  # Leave empty to disable async (sync mode, no workers needed)
+  redisUrl: ""
+
+  # Feature flags (all official flags, set to desired state)
+  featureFlags:
+    ENABLE_TEMPLATE_PROCESSING: "true"
+    DASHBOARD_NATIVE_FILTERS: "true"
+    DASHBOARD_CROSS_FILTERS: "true"
+    ENABLE_JAVASCRIPT_CONTROLS: "false"
+    ALERT_REPORTS: "false"
+
+  # Extra env vars forwarded verbatim into the container
+  extraEnv: {}
+  # Example:
+  #   SUPERSET_WEBSERVER_TIMEOUT: "300"
+  #   WTF_CSRF_ENABLED: "true"
+
+probes:
+  enabled: true
+  liveness:
+    httpGet:
+      path: /health
+      port: 8088
+    initialDelaySeconds: 90
+    periodSeconds: 20
+    failureThreshold: 5
+  readiness:
+    httpGet:
+      path: /health
+      port: 8088
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    failureThreshold: 5
+
+resources:
+  requests:
+    cpu: "500m"
+    memory: "1Gi"
+  limits:
+    cpu: "1500m"
+    memory: "2Gi"
+
+# Persistent volume for SQLite metadata DB (used only when sqlalchemyDatabaseUri is SQLite)
+persistence:
+  enabled: true
+  storageClass: ""        # leave empty to use cluster default StorageClass
+  accessMode: ReadWriteOnce
+  size: 5Gi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

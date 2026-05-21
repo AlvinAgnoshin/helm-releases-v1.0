@@ -1,0 +1,137 @@
+# ==============================================================================
+# Kubernetes Services — one per LiveKit component
+#
+# CRITICAL: Consul Connect (connect-inject: true) requires a K8s Service
+# for each pod. consul-connect-inject-init polls Consul until the service
+# appears in the catalog. The service appears only after the K8s Service
+# endpoint is populated by kube-proxy. Without a Service, connect-inject-init
+# retries forever then times out → Init:Error.
+#
+# All services are headless (clusterIP: None) with publishNotReadyAddresses: true
+# so pods are DNS-resolvable before readiness checks pass.
+# The Service name MUST match consul.hashicorp.com/connect-service annotation.
+# ==============================================================================
+
+{{- if .Values.livekit.enabled }}
+---
+# livekit-server — WebSocket + RTC HTTP port
+apiVersion: v1
+kind: Service
+metadata:
+  name: livekit-server
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- $c := dict "component" "server" }}
+    {{- include "livekit.componentLabels" (merge $c .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: http
+      port: {{ .Values.livekit.config.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "livekit.componentSelectorLabels" (merge $c .) | nindent 4 }}
+{{- end }}
+
+{{- if .Values.sip.enabled }}
+---
+# livekit-sip — SIP signalling
+apiVersion: v1
+kind: Service
+metadata:
+  name: livekit-sip
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- $c := dict "component" "sip" }}
+    {{- include "livekit.componentLabels" (merge $c .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: sip-udp
+      port: 5060
+      targetPort: sip-udp
+      protocol: UDP
+    - name: sip-tcp
+      port: 5060
+      targetPort: sip-tcp
+      protocol: TCP
+  selector:
+    {{- include "livekit.componentSelectorLabels" (merge $c .) | nindent 4 }}
+{{- end }}
+
+{{- if .Values.egress.enabled }}
+---
+# livekit-egress
+apiVersion: v1
+kind: Service
+metadata:
+  name: livekit-egress
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- $c := dict "component" "egress" }}
+    {{- include "livekit.componentLabels" (merge $c .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: http
+      port: 7881
+      targetPort: 7881
+      protocol: TCP
+  selector:
+    {{- include "livekit.componentSelectorLabels" (merge $c .) | nindent 4 }}
+{{- end }}
+
+{{- if .Values.ingress.enabled }}
+---
+# livekit-ingress
+apiVersion: v1
+kind: Service
+metadata:
+  name: livekit-ingress
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- $c := dict "component" "ingress" }}
+    {{- include "livekit.componentLabels" (merge $c .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: http
+      port: 7882
+      targetPort: 7882
+      protocol: TCP
+  selector:
+    {{- include "livekit.componentSelectorLabels" (merge $c .) | nindent 4 }}
+{{- end }}
+
+{{- if .Values.redis.enabled }}
+---
+# livekit-redis
+apiVersion: v1
+kind: Service
+metadata:
+  name: livekit-redis
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- $c := dict "component" "redis" }}
+    {{- include "livekit.componentLabels" (merge $c .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+      protocol: TCP
+  selector:
+    {{- include "livekit.componentSelectorLabels" (merge $c .) | nindent 4 }}
+{{- end }}

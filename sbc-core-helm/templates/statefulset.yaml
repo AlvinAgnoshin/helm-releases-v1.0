@@ -1,0 +1,220 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Values.name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "kamailio-dmq.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ .Values.service.name }}
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "kamailio-dmq.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kamailio-dmq.selectorLabels" . | nindent 8 }}
+      annotations:
+        {{- if .Values.multus.enabled }}
+        {{- /*
+          v1.2 — Single shared NAD annotation, same for every pod.
+
+          v1.1 tried to patch k8s.v1.cni.cncf.io/networks from a network-selector
+          init container. This is fundamentally broken: Multus reads the annotation
+          at pod-sandbox creation, BEFORE any init container runs. Result: every
+          pod got pod-0's NAD and pod-1 died with "Could not allocate IP in range".
+
+          Fix: one shared private NAD + one shared public NAD (per slot).
+          Whereabouts IPAM allocates a unique IP per pod from the pool automatically.
+          The annotation is static and identical for all pods — no patching needed.
+        */}}
+        k8s.v1.cni.cncf.io/networks: {{ include "multus.nadNetworkAnnotation" . | quote }}
+        {{- end }}
+        {{- if .Values.consul.enabled }}
+        consul.hashicorp.com/connect-inject:         "true"
+        consul.hashicorp.com/transparent-proxy:      "false"
+        consul.hashicorp.com/connect-service:        {{ .Values.consul.connectService | quote }}
+        consul.hashicorp.com/connect-service-port:   "sip-udp"
+        consul.hashicorp.com/transparent-proxy-exclude-inbound-ports:  {{ .Values.consul.excludeInboundPorts | quote }}
+        consul.hashicorp.com/transparent-proxy-exclude-outbound-ports: {{ .Values.consul.excludeOutboundPorts | quote }}
+        {{- /* Placeholder consul annotations — consul-tag-patcher overwrites these at runtime. */}}
+        {{- $maxPriv := 0 }}
+        {{- $maxPub  := 0 }}
+        {{- range $podIdx, $podCfg := .Values.multus.pods }}
+          {{- if $podCfg.privateInterface.enabled }}{{- if gt 1 $maxPriv }}{{- $maxPriv = 1 }}{{- end }}{{- end }}
+          {{- if $podCfg.publicInterface.enabled }}
+            {{- $pubCnt := len $podCfg.publicInterface.ipam }}
+            {{- if gt $pubCnt $maxPub }}{{- $maxPub = $pubCnt }}{{- end }}
+          {{- end }}
+        {{- end }}
+        {{- range $i := until $maxPriv }}
+        {{- $suffix := "" }}{{- if gt (add $i 1) 1 }}{{- $suffix = printf "_%d" (add $i 1) }}{{- end }}
+        consul.hashicorp.com/service-meta-private_multus_ip{{ $suffix }}: "pending"
+        {{- end }}
+        {{- range $i := until $maxPub }}
+        {{- $suffix := "" }}{{- if gt (add $i 1) 1 }}{{- $suffix = printf "_%d" (add $i 1) }}{{- end }}
+        consul.hashicorp.com/service-meta-public_multus_ip{{ $suffix }}: "pending"
+        {{- end }}
+        consul.hashicorp.com/service-meta-zone: {{ .Values.consul.zone | quote }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ .Values.consul.serviceAccountName }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 15
+      dnsPolicy: {{ .Values.dnsPolicy }}
+
+      initContainers:
+        # ── Step 1 — fix-routing ────────────────────────────────────────────
+        # Waits for net1..netN and fixes cluster routes. Ordinal-aware via
+        # ORDINAL_NAD_MAP (uniform in v1.2 since all pods share the same NADs).
+        {{- include "sbc.fixRouting" . | nindent 8 }}
+
+        # ── Step 2 — consul-tag-patcher ─────────────────────────────────────
+        # Patches pod annotations with live Multus IPs for Consul registration.
+        {{- if .Values.consul.enabled }}
+        {{- include "sbc.consulTagPatcher" (dict
+              "port" (toString .Values.kamailio.sip.udpPort)
+              "ctx"  .
+           ) | nindent 8 }}
+        {{- end }}
+
+        # ── Step 3 — wait-for-network ───────────────────────────────────────
+        # Polls until all Multus interfaces for this pod have IPs.
+        {{- $totalIfaces := include "multus.totalInterfaceCount" . }}
+        {{- $totalMap := list }}
+        {{- range .Values.multus.pods }}
+          {{- $totalMap = append $totalMap $totalIfaces }}
+        {{- end }}
+        - name: wait-for-network
+          image: {{ .Values.initContainers.waitForNetwork.image }}
+          imagePullPolicy: {{ .Values.initContainers.waitForNetwork.imagePullPolicy }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ORDINAL_TOTAL_MAP
+              value: {{ join "|" $totalMap | quote }}
+          command:
+            - sh
+            - -c
+            - |
+              ORDINAL=$(echo "${POD_NAME}" | awk -F'-' '{print $NF}')
+              TOTAL=$(echo "${ORDINAL_TOTAL_MAP}" | tr '|' '\n' | sed -n "$((ORDINAL + 1))p")
+              echo "[wait-for-network] ordinal=${ORDINAL} total_interfaces=${TOTAL}"
+
+              ALL_UP=0
+              for i in $(seq 1 {{ .Values.initContainers.waitForNetwork.waitTimeout }}); do
+                ALL_UP=1
+                for n in $(seq 1 ${TOTAL}); do
+                  ip addr show "net${n}" 2>/dev/null | grep -q "inet " || ALL_UP=0
+                done
+                if [ "$ALL_UP" -eq 1 ]; then
+                  echo "[wait-for-network] All ${TOTAL} interface(s) have IPs"
+                  ip addr show
+                  exit 0
+                fi
+                echo "[wait-for-network] Attempt $i — not all interfaces ready..."
+                sleep {{ .Values.initContainers.waitForNetwork.checkInterval }}
+              done
+              echo "[wait-for-network] WARNING: timeout reached, continuing anyway"
+              ip addr show
+              exit 0
+
+      containers:
+        - name: kamailio
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/bash"]
+          args: ["{{ .Values.configMap.mountPath }}/startup.sh"]
+          ports:
+            - name: sip-udp
+              containerPort: {{ .Values.kamailio.sip.udpPort }}
+              protocol: UDP
+            - name: sip-tcp
+              containerPort: {{ .Values.kamailio.sip.tcpPort }}
+              protocol: TCP
+            - name: sip-tls-wss
+              containerPort: {{ .Values.kamailio.sip.tlsPort }}
+              protocol: TCP
+            - name: dmq
+              containerPort: {{ .Values.kamailio.dmq.port }}
+              protocol: UDP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: TOTAL_REPLICAS
+              value: {{ .Values.replicaCount | quote }}
+            - name: SLEEP_BEFORE_START
+              value: {{ .Values.startup.sleepBeforeStart | quote }}
+            - name: FALLBACK_IP
+              value: {{ .Values.startup.fallbackIP | quote }}
+            {{- /*
+              v1.2: ORDINAL_NAD_MAP is uniform — every pod has the same interface
+              counts since they all use the shared NADs.
+            */}}
+            - name: ORDINAL_NAD_MAP
+              value: {{ include "multus.ordinalPrivPubMap" . | quote }}
+            - name: ORDINAL_PRIVPUB_MAP
+              value: {{ include "multus.ordinalPrivPubMap" . | quote }}
+          livenessProbe:
+            exec:
+              command: [sh, -c, "pgrep -x kamailio > /dev/null"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: kamailio-conf
+              mountPath: {{ .Values.configMap.mountPath }}/kamailio.cfg.template
+              subPath: kamailio.cfg
+            - name: kamailio-conf
+              mountPath: {{ .Values.configMap.mountPath }}/kamctlrc
+              subPath: kamctlrc
+            - name: kamailio-conf
+              mountPath: {{ .Values.configMap.mountPath }}/startup.sh
+              subPath: startup.sh
+            - name: kamailio-conf
+              mountPath: {{ .Values.configMap.mountPath }}/tls.cfg
+              subPath: tls.cfg
+            - name: kamailio-conf
+              mountPath: /etc/kamailio/nats/ca.crt
+              subPath: nats-ca.crt
+            - name: kamailio-tls
+              mountPath: {{ .Values.configMap.mountPath }}/tls
+              readOnly: true
+            {{- if .Values.volumes.tmpConfig.enabled }}
+            - name: tmp-config
+              mountPath: /tmp
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+
+      volumes:
+        - name: kamailio-conf
+          configMap:
+            name: {{ .Values.configMap.name }}
+            defaultMode: 0755
+        - name: kamailio-tls
+          secret:
+            secretName: {{ .Values.existingSecrets.tls }}
+        {{- if .Values.volumes.tmpConfig.enabled }}
+        - name: tmp-config
+          emptyDir: {}
+        {{- end }}

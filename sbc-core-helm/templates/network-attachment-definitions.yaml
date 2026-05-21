@@ -1,0 +1,163 @@
+{{/*
+  v1.2 — Shared-pool NetworkAttachmentDefinitions (one NAD per role, not per pod)
+  ─────────────────────────────────────────────────────────────────────────────────
+  PROBLEM FIXED: v1.1 created per-pod NADs (macvlan-sbc-core-private-pod0,
+  macvlan-sbc-core-private-pod1, …) and tried to patch the
+  k8s.v1.cni.cncf.io/networks annotation at init-container time. That is
+  fundamentally broken: Multus reads the annotation when the pod *sandbox* is
+  created, before any init container runs. So every pod got pod-0's NAD, and
+  pod-1 failed with "Could not allocate IP in range: ip: 192.168.9.60".
+
+  FIX: One shared private NAD + one shared public NAD (per public NIC count).
+  Whereabouts IPAM covers the full IP pool (rangeStart=pod0IP, rangeEnd=podNIP).
+  Whereabouts guarantees a unique IP per pod automatically — no patching needed.
+  The StatefulSet annotation is static and correct for every pod.
+
+  NAD naming (v1.2):
+    Private:  <privateInterfaceNamePrefix>        (shared by all pods)
+    Public 1: <publicInterfaceNamePrefix>          (shared by all pods)
+    Public M≥2: <publicInterfaceNamePrefix>-pub<M> (shared by all pods)
+
+  IPAM range: computed from the union of all pods' rangeStart/rangeEnd values
+  so Whereabouts can freely assign one IP per pod from the pool.
+*/}}
+{{- if .Values.multus.enabled }}
+
+{{/*
+  ── PRIVATE shared NAD ──────────────────────────────────────────────────────
+  Enabled if ANY pod has privateInterface.enabled = true.
+  IPAM range spans the min rangeStart → max rangeEnd across all pods.
+*/}}
+{{- $anyPrivate := false }}
+{{- $privRangeStart := "" }}
+{{- $privRangeEnd   := "" }}
+{{- $privRange      := "" }}
+{{- $privGateway    := "" }}
+{{- range $podIdx, $podCfg := .Values.multus.pods }}
+  {{- if $podCfg.privateInterface.enabled }}
+    {{- $anyPrivate = true }}
+    {{- $ipam := $podCfg.privateInterface.ipam }}
+    {{- if eq $privRangeStart "" }}
+      {{- $privRangeStart = $ipam.rangeStart }}
+      {{- $privRangeEnd   = $ipam.rangeEnd   }}
+      {{- $privRange      = $ipam.range      }}
+      {{- $privGateway    = $ipam.gateway    }}
+    {{- else }}
+      {{/* Keep lowest rangeStart, highest rangeEnd */}}
+      {{- if lt $ipam.rangeStart $privRangeStart }}{{- $privRangeStart = $ipam.rangeStart }}{{- end }}
+      {{- if gt $ipam.rangeEnd   $privRangeEnd   }}{{- $privRangeEnd   = $ipam.rangeEnd   }}{{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+
+{{- if $anyPrivate }}
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: {{ .Values.multus.privateInterfaceNamePrefix }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "kamailio-dmq.labels" . | nindent 4 }}
+    multus-role: private
+    multus-pool: shared
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "type": "macvlan",
+      "master": {{ .Values.multus.masterInterface | quote }},
+      "mode": "bridge",
+      "ipam": {
+        "type": "whereabouts",
+        "range": {{ $privRange | quote }},
+        "range_start": {{ $privRangeStart | quote }},
+        "range_end": {{ $privRangeEnd | quote }},
+        "routes": [
+          { "dst": "0.0.0.0/0", "gw": {{ $privGateway | quote }} }
+        ]
+      },
+      "dns": {
+        "nameservers": ["8.8.8.8", {{ $privGateway | quote }}],
+        "domain": "local",
+        "search": ["local"]
+      }
+    }
+{{- end }}{{/* end anyPrivate */}}
+
+{{/*
+  ── PUBLIC shared NADs ───────────────────────────────────────────────────────
+  One NAD per public-NIC slot (slot 1 = first public NIC for every pod, etc.)
+  Enabled if ANY pod has publicInterface.enabled = true.
+  IPAM range spans the min→max across all pods for that slot index.
+*/}}
+{{- $maxPubCount := 0 }}
+{{- range $podIdx, $podCfg := .Values.multus.pods }}
+  {{- if $podCfg.publicInterface.enabled }}
+    {{- $cnt := len $podCfg.publicInterface.ipam }}
+    {{- if gt $cnt $maxPubCount }}{{- $maxPubCount = $cnt }}{{- end }}
+  {{- end }}
+{{- end }}
+
+{{- range $pubSlot := until $maxPubCount }}
+{{- $pubNum := add $pubSlot 1 }}
+{{- $slotRangeStart := "" }}
+{{- $slotRangeEnd   := "" }}
+{{- $slotRange      := "" }}
+{{- $slotGateway    := "" }}
+{{- range $podIdx, $podCfg := $.Values.multus.pods }}
+  {{- if $podCfg.publicInterface.enabled }}
+    {{- if lt $pubSlot (len $podCfg.publicInterface.ipam) }}
+      {{- $ipam := index $podCfg.publicInterface.ipam $pubSlot }}
+      {{- if eq $slotRangeStart "" }}
+        {{- $slotRangeStart = $ipam.rangeStart }}
+        {{- $slotRangeEnd   = $ipam.rangeEnd   }}
+        {{- $slotRange      = $ipam.range      }}
+        {{- $slotGateway    = $ipam.gateway    }}
+      {{- else }}
+        {{- if lt $ipam.rangeStart $slotRangeStart }}{{- $slotRangeStart = $ipam.rangeStart }}{{- end }}
+        {{- if gt $ipam.rangeEnd   $slotRangeEnd   }}{{- $slotRangeEnd   = $ipam.rangeEnd   }}{{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- if ne $slotRangeStart "" }}
+{{- $nadName := $.Values.multus.publicInterfaceNamePrefix }}
+{{- if gt $pubNum 1 }}{{- $nadName = printf "%s-pub%d" $.Values.multus.publicInterfaceNamePrefix $pubNum }}{{- end }}
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: {{ $nadName }}
+  namespace: {{ $.Values.namespace }}
+  labels:
+    {{- include "kamailio-dmq.labels" $ | nindent 4 }}
+    multus-role: public
+    multus-pool: shared
+    multus-public-slot: {{ $pubNum | quote }}
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "type": "macvlan",
+      "master": {{ $.Values.multus.masterInterface | quote }},
+      "mode": "bridge",
+      "ipam": {
+        "type": "whereabouts",
+        "range": {{ $slotRange | quote }},
+        "range_start": {{ $slotRangeStart | quote }},
+        "range_end": {{ $slotRangeEnd | quote }},
+        "routes": [
+          { "dst": "0.0.0.0/0", "gw": {{ $slotGateway | quote }} }
+        ]
+      },
+      "dns": {
+        "nameservers": ["8.8.8.8", {{ $slotGateway | quote }}],
+        "domain": "local",
+        "search": ["local"]
+      }
+    }
+{{- end }}
+{{- end }}{{/* end range pubSlot */}}
+
+{{- end }}{{/* end multus.enabled */}}

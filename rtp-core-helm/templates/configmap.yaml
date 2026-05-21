@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rtpengine-conf
+  namespace: {{ .Values.namespace }}
+data:
+  rtpengine.conf: |
+{{ .Files.Get "files/rtpengine.conf" | indent 4 }}

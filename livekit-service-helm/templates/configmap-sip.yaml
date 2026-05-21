@@ -1,0 +1,60 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "livekit.fullname" . }}-sip
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- include "livekit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sip
+data:
+  sip.yaml: |
+    api_key: {{ .Values.sip.config.apiKey | quote }}
+    api_secret: {{ .Values.apiSecret | quote }}
+    ws_url: "ws://{{ .Values.macvlan.server.ip }}:{{ .Values.livekit.config.port }}"
+    # node_ip — static MacVLAN IP pinned by whereabouts.
+    # Required so SIP knows which IP to use for SIP signalling on net1.
+    node_ip: {{ .Values.macvlan.sip.ip | quote }}
+    use_external_ip: false
+    redis:
+      address: "{{ .Values.macvlan.redis.ip }}:6379"
+      db: 0
+{{- if .Values.sip.config.floodProtection }}
+    flood_protection:
+      enabled: {{ .Values.sip.config.floodProtection.enabled }}
+{{- if .Values.sip.config.floodProtection.invitesPerSecond }}
+      invites_per_second: {{ .Values.sip.config.floodProtection.invitesPerSecond }}
+{{- end }}
+{{- if .Values.sip.config.floodProtection.burst }}
+      burst: {{ .Values.sip.config.floodProtection.burst }}
+{{- end }}
+{{- end }}
+{{- if .Values.sip.config.rateLimits }}
+    rate_limits:
+{{- if .Values.sip.config.rateLimits.invitesPerMinute }}
+      invites_per_minute: {{ .Values.sip.config.rateLimits.invitesPerMinute }}
+{{- end }}
+{{- if .Values.sip.config.rateLimits.invitesBurst }}
+      invites_burst: {{ .Values.sip.config.rateLimits.invitesBurst }}
+{{- end }}
+{{- end }}
+    sip:
+      listen: "0.0.0.0:5060"
+      inbound:
+        default_context: {{ .Values.sip.config.inbound.defaultContext | quote }}
+      endpoints:
+{{- if .Values.sip.config.endpoints }}
+{{- range .Values.sip.config.endpoints }}
+        - name: {{ .name }}
+          username: {{ .username | quote }}
+          password: {{ .password | quote }}
+          allow:
+{{- range .allow }}
+            - {{ . | quote }}
+{{- end }}
+          outbound_address: {{ .outboundAddress | quote }}
+          from: {{ .from | quote }}
+          transfer_mode: {{ .transferMode }}
+{{- end }}
+{{- else }}
+        []
+{{- end }}

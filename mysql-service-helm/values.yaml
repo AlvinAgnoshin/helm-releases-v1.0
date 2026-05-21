@@ -1,0 +1,85 @@
+# ──────────────────────────────────────────────────────────────────────────────
+#  MySQL Cluster — values.yaml
+#  1 Primary + 2 Secondary, MySQL 8 Group Replication
+#  MacVLAN (net1 = 192.168.x.x) — ONLY IP exposed in Consul
+#  Consul Connect (Envoy sidecar) — identical pattern to Kamailio/RTPEngine
+# ──────────────────────────────────────────────────────────────────────────────
+
+image:
+  repository: mysql
+  tag: "8.0.36"
+  pullPolicy: IfNotPresent
+
+namespace: "mysql-cluster"
+
+rootPassword: "root"
+
+users:
+  - name: "appuser"
+    password: "App@1234"
+  - name: "dbadmin"
+    password: "Dba@5678"
+
+macvlan:
+  primary:    "macvlan-mysql-primary"
+  secondary0: "macvlan-mysql-secondary0"
+  secondary1: "macvlan-mysql-secondary1"
+
+groupReplication:
+  groupName: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+  groupPort: 33061
+
+storage:
+  size: "15Gi"
+  storageClass: "longhorn-mysql"
+
+resources:
+  requests:
+    cpu: "500m"
+    memory: "512Mi"
+  limits:
+    cpu: "2"
+    memory: "2Gi"
+
+mysqlPort: 3306
+
+mysqlConfig:
+  maxConnections: 500
+  innodbBufferPoolSize: "512M"
+
+# ── Consul registration ────────────────────────────────────────────────────────
+# connect-inject: true  → Envoy sidecar injected, handles health checks over
+#   eth0 (pod IP). Consul marks the service healthy without needing to reach
+#   the MacVLAN IP — stable reachability regardless of node topology.
+# transparent-proxy: false → no iptables redirect. MySQL TCP (3306) and GR
+#   XCOM (33061) bypass Envoy completely. Envoy only handles its own listener.
+# excludeInbound/OutboundPorts → belt-and-suspenders: all MySQL ports bypass
+#   Envoy even if transparent-proxy is accidentally enabled cluster-wide.
+# consul-tag-patcher init container patches service-meta with MULTUS_IP only.
+# NO agentPodIPs needed — Consul Connect manages full service lifecycle.
+# CRITICAL: serviceAccountName MUST equal connectService (webhook enforces this)
+consul:
+  enabled: true
+  url: "https://consul-server.consul.svc.cluster.local:8501"
+  token: "693c91b6-88d9-87b2-3331-e6025c8f2cb8"
+  connectService: "mysql-service"
+  serviceAccountName: "mysql-service"
+  zone: "ZONE-1"
+  # Ports excluded from Envoy transparent proxy
+  excludeInboundPorts:  "3306,33061"
+  excludeOutboundPorts: "3306,33061"
+
+# ── Probes ─────────────────────────────────────────────────────────────────────
+probes:
+  liveness:
+    enabled: false
+    initialDelaySeconds: 120
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 5
+  readiness:
+    enabled: false
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3

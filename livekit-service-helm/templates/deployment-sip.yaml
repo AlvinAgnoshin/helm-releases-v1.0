@@ -1,0 +1,120 @@
+{{- if .Values.sip.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "livekit.fullname" . }}-sip
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- $c := dict "component" "sip" }}
+    {{- include "livekit.componentLabels" (merge $c .) | nindent 4 }}
+spec:
+  replicas: {{ .Values.sip.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "livekit.componentSelectorLabels" (merge $c .) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "livekit.componentSelectorLabels" (merge $c .) | nindent 8 }}
+      annotations:
+        # k8s.v1.cni.cncf.io/networks — secondary NIC (net1).
+        # NOT v1.multus-cni.io/default-network which replaces eth0 and
+        # breaks cluster DNS and Consul reachability entirely.
+        k8s.v1.cni.cncf.io/networks: {{ .Values.macvlan.sip.name | quote }}
+        {{- if .Values.consul.enabled }}
+        consul.hashicorp.com/connect-inject:         "true"
+        consul.hashicorp.com/transparent-proxy:      "false"
+        consul.hashicorp.com/connect-service:        {{ .Values.consul.sip.connectService | quote }}
+        consul.hashicorp.com/transparent-proxy-exclude-inbound-ports:  {{ .Values.consul.sip.excludeInboundPorts | quote }}
+        consul.hashicorp.com/transparent-proxy-exclude-outbound-ports: {{ .Values.consul.sip.excludeOutboundPorts | quote }}
+        consul.hashicorp.com/service-meta-multus_ip:   "pending"
+        consul.hashicorp.com/service-meta-multus_name: {{ .Values.macvlan.sip.name | quote }}
+        consul.hashicorp.com/service-meta-zone:        {{ .Values.consul.zone | quote }}
+        consul.hashicorp.com/service-meta-role:        "livekit-sip"
+        {{- end }}
+    spec:
+      {{- if .Values.consul.enabled }}
+      serviceAccountName: {{ .Values.consul.sip.serviceAccountName }}
+      {{- end }}
+      {{- if .Values.imagePullSecrets.useExisting }}
+      imagePullSecrets:
+        - name: {{ .Values.imagePullSecrets.existingSecretName }}
+      {{- end }}
+      dnsPolicy: None
+      dnsConfig:
+        nameservers:
+          - 10.96.0.10
+        searches:
+          - {{ .Values.global.namespace }}.svc.cluster.local
+          - svc.cluster.local
+          - cluster.local
+        options:
+          - name: ndots
+            value: "5"
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        {{- include "livekit.fixRouting" . | nindent 8 }}
+        {{- if .Values.consul.enabled }}
+        {{- include "livekit.consulTagPatcher" (dict "nadName" .Values.macvlan.sip.name "port" "5060" "svcName" .Values.consul.sip.connectService "role" "livekit-sip" "ctx" .) | nindent 8 }}
+        {{- end }}
+        - name: wait-for-network
+          image: {{ .Values.initContainers.waitForNetwork.image }}
+          imagePullPolicy: {{ .Values.initContainers.waitForNetwork.imagePullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              for i in $(seq 1 {{ .Values.initContainers.waitForNetwork.waitTimeout }}); do
+                if ip addr show | grep -E "net1|eth1"; then
+                  echo "[wait-for-network] Multus interface found"; ip addr show; exit 0
+                fi
+                echo "[wait-for-network] Attempt $i — waiting {{ .Values.initContainers.waitForNetwork.checkInterval }}s..."
+                sleep {{ .Values.initContainers.waitForNetwork.checkInterval }}
+              done
+              echo "[wait-for-network] WARNING: Multus not found, continuing anyway"
+              exit 0
+      containers:
+        - name: livekit-sip
+          image: "{{ .Values.sip.image.repository }}:{{ .Values.sip.image.tag }}"
+          imagePullPolicy: {{ .Values.sip.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/livekit/sip.yaml
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: LIVEKIT_USE_EXTERNAL_IP
+              value: "false"
+          ports:
+            - name: sip-udp
+              containerPort: 5060
+              protocol: UDP
+            - name: sip-tcp
+              containerPort: 5060
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /etc/livekit
+              readOnly: true
+          resources:
+            {{- toYaml .Values.sip.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          livenessProbe:
+            exec:
+              command: [sh, -c, "pgrep -x livekit-sip > /dev/null"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "livekit.fullname" . }}-sip
+{{- end }}

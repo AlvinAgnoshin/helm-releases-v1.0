@@ -1,0 +1,52 @@
+# ============================================================
+# RTPEngine Helm Chart — Default Values
+# MacVLAN (Multus) net1 = 192.168.9.x  ← only IP exposed
+# Pod IP (eth0 / 10.244.x.x)           ← NEVER exposed
+# ============================================================
+
+namespace: rtpengine
+replicaCount: 2
+
+image:
+  repository: agnocon/agnoshinimages
+  tag: rtpengine-v1final
+  pullPolicy: Always
+
+imagePullSecrets:
+  - name: regcred
+
+# ─── Multus macvlan secondary interface ───────────────────────────────────────
+# net1 = 192.168.9.x  — the ONLY IP Kamailio / FreeSWITCH must ever see.
+# eth0 = 10.244.x.x  — pod network, never exposed in Consul or the DB table.
+multus:
+  enabled: true
+  networkName: "macvlan-rtpengine-90-91"   # NetworkAttachmentDefinition name
+  interface: "net1"                          # interface name inside the pod
+
+# ─── RTPEngine ports ──────────────────────────────────────────────────────────
+ports:
+  ng: 2223        # Kamailio NG control protocol
+  rtpStart: 10000 # RTP media range start
+  rtpEnd: 20000   # RTP media range end
+
+# ─── Security Context ─────────────────────────────────────────────────────────
+securityContext:
+  privileged: true
+  capabilities:
+    - NET_ADMIN
+    - SYS_ADMIN
+    - NET_RAW
+
+# ─── Init Containers ──────────────────────────────────────────────────────────
+initContainers:
+  fixRouting:
+    image: alpine:3.19
+    imagePullPolicy: IfNotPresent
+
+# ─── Consul ───────────────────────────────────────────────────────────────────
+# connect-inject: true   → Envoy sidecar handles health checks over eth0
+# transparent-proxy: OFF → no iptables redirect — RTP/NG stay on raw sockets
+# Service metadata carries MULTUS_IP only — pod IP is never written to Consul.
+consul:
+  enabled: true
+  zone: "ZONE-1"

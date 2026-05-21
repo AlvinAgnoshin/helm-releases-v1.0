@@ -1,0 +1,84 @@
+# ==============================================================================
+#  Admin App UI — values-staging.yaml
+# ==============================================================================
+
+namespace: admin-app
+
+replicaCount: 1
+
+image:
+  repository: agnocon/agnoshinimages
+  tag: admin-frontend-service-staging-v1.2.0
+  pullPolicy: Always
+
+imagePullSecrets:
+  - name: regcred
+
+nameOverride: ""
+fullnameOverride: "admin-frontend-service"
+
+service:
+  type: ClusterIP
+  port: 4000
+
+consul:
+  enabled: true
+  url:   "https://consul-server.consul.svc.cluster.local:8501"
+  token: "693c91b6-88d9-87b2-3331-e6025c8f2cb8"
+
+  connectInject: true
+
+  serviceName: "admin-frontend-service"
+  serviceAccountName: "admin-frontend-service"
+  zone: "ZONE-1"
+
+  excludeInboundPorts:  "4000"
+  excludeOutboundPorts: "4000"
+
+multus:
+  enabled: true
+  networkAttachmentDefinition: "macvlan-frontend-service"
+
+dnsPolicy: ClusterFirst
+
+initContainers:
+  fixRouting:
+    image: alpine:3.19
+    imagePullPolicy: IfNotPresent
+
+app:
+  apiBaseUrl:           "VITE_API_BASE_URL_PLACEHOLDER"
+  googleOauthClientId:  "VITE_GOOGLE_OAUTH_CLIENT_ID_PLACEHOLDER"
+  cryptoSecretKey:      "VITE_CRYPTO_SECRET_KEY_PLACEHOLDER"
+  supersetUrl:          "VITE_SUPERSET_URL_PLACEHOLDER"
+  supersetSdkDomain:    "VITE_SUPERSET_SDK_DOMAIN_PLACEHOLDER"
+  supersetUsername:     "VITE_SUPERSET_USERNAME_PLACEHOLDER"
+  supersetPassword:     "VITE_SUPERSET_PASSWORD_PLACEHOLDER"
+  webhookUrl:           "VITE_WEBHOOK_URL_PLACEHOLDER"
+
+probes:
+  enabled: false
+  liveness:
+    httpGet:
+      path: /health
+      port: 4000
+    initialDelaySeconds: 30
+    periodSeconds: 10
+  readiness:
+    httpGet:
+      path: /health
+      port: 4000
+    initialDelaySeconds: 15
+    periodSeconds: 5
+
+resources:
+  requests:
+    cpu: "300m"
+    memory: "512Mi"
+  limits:
+    cpu: "800m"
+    memory: "1Gi"
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

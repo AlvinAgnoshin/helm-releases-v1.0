@@ -1,0 +1,181 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "freeswitch-dialplan.fullname" . }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "freeswitch-dialplan.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "freeswitch-dialplan.fullname" . }}
+  replicas: {{ .Values.replicaCount }}
+  podManagementPolicy: {{ .Values.statefulset.podManagementPolicy }}
+  updateStrategy:
+    type: {{ .Values.statefulset.updateStrategy.type }}
+  selector:
+    matchLabels:
+      {{- include "freeswitch-dialplan.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+
+        {{- if .Values.multus.enabled }}
+        k8s.v1.cni.cncf.io/networks: {{ .Values.multus.networkName }}
+        {{- end }}
+
+        {{- if .Values.consul.serviceName }}
+        # Consul Connect sidecar injection — Envoy handles health checks over
+        # eth0 (pod network). Works on any node regardless of MacVLAN topology.
+        # transparent-proxy disabled so app traffic on port 9999 bypasses Envoy.
+        consul.hashicorp.com/connect-inject:         "true"
+        consul.hashicorp.com/transparent-proxy:      "false"
+        consul.hashicorp.com/connect-service:        {{ .Values.consul.serviceName | quote }}
+        consul.hashicorp.com/transparent-proxy-exclude-inbound-ports:  {{ .Values.consul.excludeInboundPorts | quote }}
+        consul.hashicorp.com/transparent-proxy-exclude-outbound-ports: {{ .Values.consul.excludeOutboundPorts | quote }}
+        # Placeholder annotations — consul-tag-patcher init container overwrites
+        # these with the live Multus IP before Consul Connect reads them.
+        consul.hashicorp.com/service-meta-multus_ip:   "pending"
+        consul.hashicorp.com/service-meta-multus_name: {{ .Values.multus.networkName | quote }}
+        consul.hashicorp.com/service-meta-zone:        {{ .Values.consul.zone | quote }}
+        {{- end }}
+
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+
+      labels:
+        {{- include "freeswitch-dialplan.selectorLabels" . | nindent 8 }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.statefulset.terminationGracePeriodSeconds }}
+
+      {{- if .Values.consul.serviceName }}
+      serviceAccountName: {{ .Values.consul.serviceAccountName }}
+      {{- end }}
+
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      initContainers:
+        # Step 1 — fix routing:
+        #   a) Route cluster CIDRs via eth0 so consul-connect-inject-init and
+        #      the Envoy sidecar can reach consul-server and the K8s API.
+        #   b) Policy routing table 100 so eth0-sourced packets reply via eth0
+        #      — prevents asymmetric routing that causes Envoy readiness probe
+        #      i/o timeout and leaves pods stuck at 1/2.
+        {{- include "routing.fixRouting" . | nindent 8 }}
+
+        # Step 2 — patch pod annotations with the live Multus (MacVLAN) IP.
+        # Consul Connect reads these annotations when registering the service,
+        # so service-meta shows the correct MacVLAN address for lookups.
+        # No direct HTTP API registration — Consul Connect owns the lifecycle.
+        {{- if .Values.consul.serviceName }}
+        {{- include "routing.consulTagPatcher" (dict "nadName" .Values.multus.networkName "port" (toString .Values.service.targetPort) "ctx" .) | nindent 8 }}
+        {{- end }}
+
+        # Step 3 — wait for Multus interface to be fully up before app starts
+        {{- if .Values.multus.enabled }}
+        - name: wait-for-network
+          image: {{ .Values.initContainers.waitForNetwork.image }}
+          imagePullPolicy: {{ .Values.initContainers.waitForNetwork.imagePullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              for i in $(seq 1 {{ .Values.initContainers.waitForNetwork.waitTimeout }}); do
+                if ip addr show | grep -E "net1|eth1"; then
+                  echo "[wait-for-network] Multus interface found"
+                  ip addr show
+                  exit 0
+                fi
+                echo "[wait-for-network] Attempt $i — waiting {{ .Values.initContainers.waitForNetwork.checkInterval }}s..."
+                sleep {{ .Values.initContainers.waitForNetwork.checkInterval }}
+              done
+              echo "[wait-for-network] WARNING: Multus interface not found after timeout — continuing anyway"
+              exit 0
+        {{- end }}
+
+      containers:
+        - name: routing-service
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/bash", "/app/startup.sh"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.targetPort }}
+              protocol: TCP
+          # ── No envFrom here ────────────────────────────────────────────────
+          # All runtime config is fetched from Consul KV by startup.sh and
+          # written into /app/.env. No ConfigMap env vars, no Secret env vars.
+          # The only injected env vars are downward-API fields below.
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            # ── Consul TLS — tell Node.js to trust the internal Consul CA ──────
+            # Secret 'consul-ca-cert' must exist in the freeswitch namespace:
+            #   kubectl create secret geneyric consul-ca-cert \
+            #     --from-file=ca.crt=consul-ca.crt -n freeswitch
+            - name: NODE_EXTRA_CA_CERTS
+              value: /etc/consul-ca/ca.crt
+          volumeMounts:
+            - name: config
+              mountPath: /app/startup.sh
+              subPath: startup.sh
+            # ── Mount Consul CA cert into the container ────────────────────────
+            - name: consul-ca-cert
+              mountPath: /etc/consul-ca
+              readOnly: true
+          {{- if .Values.healthCheck.enabled }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.healthCheck.path }}
+              port: {{ .Values.service.targetPort }}
+            initialDelaySeconds: {{ .Values.healthCheck.livenessProbe.initialDelaySeconds }}
+            periodSeconds:       {{ .Values.healthCheck.livenessProbe.periodSeconds }}
+            timeoutSeconds:      {{ .Values.healthCheck.livenessProbe.timeoutSeconds }}
+            failureThreshold:    {{ .Values.healthCheck.livenessProbe.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.healthCheck.path }}
+              port: {{ .Values.service.targetPort }}
+            initialDelaySeconds: {{ .Values.healthCheck.readinessProbe.initialDelaySeconds }}
+            periodSeconds:       {{ .Values.healthCheck.readinessProbe.periodSeconds }}
+            timeoutSeconds:      {{ .Values.healthCheck.readinessProbe.timeoutSeconds }}
+            failureThreshold:    {{ .Values.healthCheck.readinessProbe.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "freeswitch-dialplan.fullname" . }}-config
+            defaultMode: 0755
+        # ── Consul CA cert — sourced from Secret created via kubectl ────────────
+        - name: consul-ca-cert
+          secret:
+            secretName: consul-ca-cert
+
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

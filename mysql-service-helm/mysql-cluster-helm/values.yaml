@@ -1,0 +1,115 @@
+# ==============================================================================
+#  MySQL Group Replication HA — values.yaml
+#
+#  Architecture  : 1 Primary  +  2 Secondary  (Group Replication, single-primary)
+#  Failover      : Automatic — GR elects new primary when current primary fails.
+#                  No external agent needed. GR majority vote (2 of 3 members).
+#  Multus        : PRIMARY ONLY gets MacVLAN net1 (LAN IP for external access).
+#                  Secondaries use eth0 only — internal replication via headless DNS.
+#  Consul        : connect-inject Envoy sidecar (same pattern as Redis/Kamailio).
+#                  consul-tag-patcher patches service-meta with MacVLAN IP.
+#                  Only primary MacVLAN IP written — secondaries use pod IP.
+#  Storage       : Reuses existing PVCs:
+#                    data-mysql-cluster-primary-0       (15Gi)
+#                    data-mysql-cluster-secondary-0-0   (15Gi)
+#                    data-mysql-cluster-secondary-1-0   (15Gi)
+#  NADs          : Reuses existing:
+#                    macvlan-mysql-primary
+#  Resources     : Guaranteed QoS (request=limit) — 1 CPU / 2Gi each pod
+# ==============================================================================
+
+image:
+  repository: mysql
+  tag: "8.0.36"
+  pullPolicy: IfNotPresent
+
+namespace: "mysql-cluster"
+
+rootPassword: "root"
+
+users:
+  - name: "appuser"
+    password: "App@1234"
+  - name: "dbadmin"
+    password: "Dba@5678"
+
+# ------------------------------------------------------------------------------
+# Multus MacVLAN — PRIMARY ONLY
+# Secondaries do NOT get a MacVLAN NIC. They replicate over eth0 (headless DNS).
+# External LAN clients reach MySQL via the primary's MacVLAN IP only.
+# After a GR failover, the new primary pod does NOT automatically get the
+# MacVLAN IP (pod labels change, Multus is static per-pod).
+# The MacVLAN IP is used for Consul metadata lookup only — routing engine
+# reads service-meta-multus_ip to know the LAN entry point.
+# ------------------------------------------------------------------------------
+macvlan:
+  primary: "macvlan-mysql-primary"
+
+groupReplication:
+  groupName: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+  groupPort: 33061
+
+storage:
+  size: "15Gi"
+  storageClass: "longhorn-mysql"
+
+# ------------------------------------------------------------------------------
+# Resources — Guaranteed QoS (request = limit)
+# 1 CPU / 2Gi per pod as requested.
+# Guaranteed QoS = K8s reserves exact resources, pod never throttled, last evicted.
+# ------------------------------------------------------------------------------
+resources:
+  primary:
+    requests:
+      cpu: "1000m"
+      memory: "2Gi"
+    limits:
+      cpu: "1000m"
+      memory: "2Gi"
+  secondary:
+    requests:
+      cpu: "1000m"
+      memory: "2Gi"
+    limits:
+      cpu: "1000m"
+      memory: "2Gi"
+
+mysqlPort: 3306
+
+mysqlConfig:
+  maxConnections: 500
+  innodbBufferPoolSize: "512M"
+
+# ------------------------------------------------------------------------------
+# Consul — connect-inject Envoy sidecar
+# Primary: consul-tag-patcher patches service-meta with MacVLAN IP (192.168.x.x)
+# Secondaries: no MacVLAN, so tag-patcher is skipped — Consul registers pod IP.
+# transparent-proxy: false — MySQL (3306) and GR XCOM (33061) bypass Envoy.
+# CRITICAL: serviceAccountName MUST equal connectService.
+# ------------------------------------------------------------------------------
+consul:
+  enabled: true
+  url: "https://consul-server.consul.svc.cluster.local:8501"
+  token: "693c91b6-88d9-87b2-3331-e6025c8f2cb8"
+  connectService: "mysql-service"
+  serviceAccountName: "mysql-service"
+  zone: "ZONE-1"
+  excludeInboundPorts:  "3306,33061"
+  excludeOutboundPorts: "3306,33061"
+
+# ------------------------------------------------------------------------------
+# Probes — disabled by default, enable after deployment validation
+# ------------------------------------------------------------------------------
+probes:
+  liveness:
+    enabled: false
+    initialDelaySeconds: 120
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 5
+  readiness:
+    enabled: false
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3

@@ -1,0 +1,43 @@
+# ============================================================
+# RTPEngine — Staging Values
+# Namespace : rtpengine
+# MacVLAN   : macvlan-rtpengine-90-92  (192.168.9.90-92)
+# Replicas  : 3  (rtp-core-0/1/2)
+# ============================================================
+
+namespace: rtpengine
+replicaCount: 1
+
+image:
+  repository: agnocon/agnoshinimages
+  tag: rtpengine-v1final
+  pullPolicy: Always
+
+imagePullSecrets:
+  - name: regcred
+
+multus:
+  enabled: true
+  networkName: "macvlan-rtpengine-91"
+  interface: "net1"
+
+ports:
+  ng: 2223
+  rtpStart: 10000
+  rtpEnd: 20000
+
+securityContext:
+  privileged: true
+  capabilities:
+    - NET_ADMIN
+    - SYS_ADMIN
+    - NET_RAW
+
+initContainers:
+  fixRouting:
+    image: alpine:3.19
+    imagePullPolicy: IfNotPresent
+
+consul:
+  enabled: true
+  zone: "ZONE-1"

@@ -1,0 +1,104 @@
+# cert-manager resources for NATS
+# Apply ONCE before deploying NATS:
+#   kubectl apply -f nats-cert-manager-resources.yaml
+#
+# Creates two independent certificates:
+#   1. nats-tls-hv-secret     — client connections (port 4222) + monitoring + websocket
+#   2. nats-route-tls-secret  — cluster routing (port 6222), pod-to-pod mTLS
+
+---
+# Vault Issuer in nats-prod namespace
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: vault-issuer
+  namespace: nats-prod
+spec:
+  vault:
+    server: http://vault.vault.svc.cluster.local:8200
+    path: pki_int/sign/nodejs-app-role
+    auth:
+      tokenSecretRef:
+        name: vault-token
+        key: token
+
+---
+# Certificate 1: Client TLS
+# Used by: NATS clients on port 4222, WebSocket on 8080, monitoring on 8222
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: nats-tls-hv
+  namespace: nats-prod
+spec:
+  secretName: nats-tls-hv-secret
+  duration: 8760h
+  renewBefore: 720h
+
+  subject:
+    organizations:
+      - agnoshin.com
+
+  commonName: nats-env01.agnoshin.com
+
+  dnsNames:
+    - nats-env01.agnoshin.com
+    - nats.agnoshin.com
+    - nats.nats-prod.svc.cluster.local
+    - nats.nats-prod
+    - nats
+    - localhost
+
+  ipAddresses:
+    - 192.168.9.81
+    - 192.168.9.82
+
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+
+  issuerRef:
+    name: vault-issuer
+    kind: Issuer
+    group: cert-manager.io
+
+---
+# Certificate 2: Route/Cluster TLS
+# Used by: NATS cluster routing between pods on port 6222
+# Includes headless pod DNS names for StatefulSet pod-to-pod mTLS
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: nats-route-tls
+  namespace: nats-prod
+spec:
+  secretName: nats-route-tls-secret
+  duration: 8760h
+  renewBefore: 720h
+
+  subject:
+    organizations:
+      - agnoshin.com
+
+  commonName: nats-route.agnoshin.com
+
+  dnsNames:
+    - nats-route.agnoshin.com
+    - nats.nats-prod.svc.cluster.local
+    - nats-0.nats-headless.nats-prod.svc.cluster.local
+    - nats-1.nats-headless.nats-prod.svc.cluster.local
+    - nats-2.nats-headless.nats-prod.svc.cluster.local
+    - nats.nats-prod
+    - nats
+    - localhost
+
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+
+  issuerRef:
+    name: vault-issuer
+    kind: Issuer
+    group: cert-manager.io

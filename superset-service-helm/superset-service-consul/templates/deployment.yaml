@@ -1,0 +1,206 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "superset-service.fullname" . }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "superset-service.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "superset-service.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "superset-service.selectorLabels" . | nindent 8 }}
+      annotations:
+        {{- if .Values.multus.enabled }}
+        k8s.v1.cni.cncf.io/networks: {{ .Values.multus.networkAttachmentDefinition }}
+        {{- end }}
+
+        {{- if .Values.consul.enabled }}
+        # Consul Connect sidecar injection — transparent-proxy disabled so
+        # port 8088 (Superset Gunicorn) bypasses Envoy entirely.
+        consul.hashicorp.com/connect-inject:         "true"
+        consul.hashicorp.com/transparent-proxy:      "false"
+        consul.hashicorp.com/connect-service:        {{ .Values.consul.serviceName | quote }}
+        consul.hashicorp.com/transparent-proxy-exclude-inbound-ports:  {{ .Values.consul.excludeInboundPorts | quote }}
+        consul.hashicorp.com/transparent-proxy-exclude-outbound-ports: {{ .Values.consul.excludeOutboundPorts | quote }}
+        consul.hashicorp.com/service-meta-multus_ip:   "pending"
+        consul.hashicorp.com/service-meta-multus_name: {{ .Values.multus.networkAttachmentDefinition | quote }}
+        consul.hashicorp.com/service-meta-zone:        {{ .Values.consul.zone | quote }}
+        consul.hashicorp.com/service-meta-role:        "superset"
+        {{- end }}
+
+    spec:
+      terminationGracePeriodSeconds: 30
+
+      {{- if .Values.consul.enabled }}
+      serviceAccountName: {{ .Values.consul.serviceAccountName }}
+      {{- end }}
+
+      dnsPolicy: {{ .Values.dnsPolicy }}
+
+      initContainers:
+        # Step 1 — fix routing (MacVLAN + Envoy probe asymmetric routing fix)
+        {{- include "superset-service.fixRouting" . | nindent 8 }}
+
+        # Step 2 — patch pod annotations with live Multus (MacVLAN) IP
+        {{- if .Values.consul.enabled }}
+        {{- include "superset-service.consulTagPatcher" (dict "nadName" .Values.multus.networkAttachmentDefinition "port" (toString .Values.service.port) "ctx" .) | nindent 8 }}
+        {{- end }}
+
+        # Step 3 — run superset db upgrade + init (official entrypoint pattern)
+        # Runs once before Gunicorn starts to ensure the metadata DB is up to date.
+        - name: superset-init
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              echo "[superset-init] Running DB upgrade..."
+              superset db upgrade
+              echo "[superset-init] Creating admin user (idempotent)..."
+              superset fab create-admin \
+                --username  "{{ .Values.superset.adminUser.username }}" \
+                --firstname "{{ .Values.superset.adminUser.firstName }}" \
+                --lastname  "{{ .Values.superset.adminUser.lastName }}" \
+                --email     "{{ .Values.superset.adminUser.email }}" \
+                --password  "{{ .Values.superset.adminUser.password }}" || true
+              echo "[superset-init] Running superset init..."
+              superset init
+              echo "[superset-init] Done."
+          env:
+            - name: SUPERSET_SECRET_KEY
+              value: {{ .Values.superset.secretKey | quote }}
+            - name: SQLALCHEMY_DATABASE_URI
+              value: {{ .Values.superset.sqlalchemyDatabaseUri | quote }}
+            {{- if .Values.superset.redisUrl }}
+            - name: REDIS_URL
+              value: {{ .Values.superset.redisUrl | quote }}
+            - name: CELERY_BROKER_URL
+              value: {{ .Values.superset.redisUrl | quote }}
+            - name: CELERY_RESULT_BACKEND
+              value: {{ .Values.superset.redisUrl | quote }}
+            {{- end }}
+            {{- range $key, $val := .Values.superset.featureFlags }}
+            - name: {{ $key }}
+              value: {{ $val | quote }}
+            {{- end }}
+            {{- range $key, $val := .Values.superset.extraEnv }}
+            - name: {{ $key }}
+              value: {{ $val | quote }}
+            {{- end }}
+          {{- if .Values.persistence.enabled }}
+          volumeMounts:
+            - name: superset-data
+              mountPath: /var/lib/superset
+          {{- end }}
+
+      containers:
+        - name: superset
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Official apache/superset entrypoint starts Gunicorn on 0.0.0.0:8088
+          command:
+            - /bin/sh
+            - -c
+            - |
+              exec gunicorn \
+                --bind 0.0.0.0:8088 \
+                --workers 2 \
+                --worker-class gthread \
+                --threads 4 \
+                --timeout 120 \
+                --limit-request-line 0 \
+                --limit-request-field_size 0 \
+                "superset.app:create_app()"
+          ports:
+            - name: http
+              containerPort: 8088
+              protocol: TCP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # ── Superset required ──────────────────────────────────────────
+            - name: SUPERSET_SECRET_KEY
+              value: {{ .Values.superset.secretKey | quote }}
+            - name: SQLALCHEMY_DATABASE_URI
+              value: {{ .Values.superset.sqlalchemyDatabaseUri | quote }}
+            - name: SUPERSET_WEBSERVER_PORT
+              value: "8088"
+            {{- if .Values.superset.redisUrl }}
+            - name: REDIS_URL
+              value: {{ .Values.superset.redisUrl | quote }}
+            - name: CELERY_BROKER_URL
+              value: {{ .Values.superset.redisUrl | quote }}
+            - name: CELERY_RESULT_BACKEND
+              value: {{ .Values.superset.redisUrl | quote }}
+            {{- end }}
+            # ── Feature flags ──────────────────────────────────────────────
+            {{- range $key, $val := .Values.superset.featureFlags }}
+            - name: {{ $key }}
+              value: {{ $val | quote }}
+            {{- end }}
+            # ── Consul / Multus metadata ───────────────────────────────────
+            - name: CONSUL_URL
+              value: {{ .Values.consul.url | quote }}
+            - name: CONSUL_TOKEN
+              value: {{ .Values.consul.token | quote }}
+            - name: CONSUL_ZONE
+              value: {{ .Values.consul.zone | quote }}
+            - name: MULTUS_NAD
+              value: {{ .Values.multus.networkAttachmentDefinition | quote }}
+            # ── Extra user-defined env vars ────────────────────────────────
+            {{- range $key, $val := .Values.superset.extraEnv }}
+            - name: {{ $key }}
+              value: {{ $val | quote }}
+            {{- end }}
+          {{- if .Values.resources }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- end }}
+          {{- if .Values.probes.enabled }}
+          livenessProbe:
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          {{- end }}
+          {{- if .Values.persistence.enabled }}
+          volumeMounts:
+            - name: superset-data
+              mountPath: /var/lib/superset
+          {{- end }}
+
+      {{- if .Values.persistence.enabled }}
+      volumes:
+        - name: superset-data
+          persistentVolumeClaim:
+            claimName: {{ include "superset-service.fullname" . }}-data
+      {{- end }}
+
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

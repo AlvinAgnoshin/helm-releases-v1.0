@@ -1,0 +1,140 @@
+# ==============================================================================
+#  Admin App API — values-staging.yaml
+# ==============================================================================
+
+namespace: admin-app
+
+replicaCount: 1
+
+image:
+  repository: agnocon/agnoshinimages
+  tag: admin-backend-service-staging-v1.2.0
+  pullPolicy: Always
+
+imagePullSecrets:
+  - name: regcred
+
+nameOverride: ""
+fullnameOverride: "admin-backend-service"
+
+service:
+  type: ClusterIP
+  port: 5001
+
+tls:
+  enabled: true
+  secretName: admin-api-tls-hv-secret
+  mountPath: /etc/tls
+
+# ------------------------------------------------------------------------------
+# Consul — Consul Connect inject (Envoy sidecar)
+# connect-inject: true — Consul injects an Envoy sidecar. Health checks go
+# via eth0 (pod network) so MacVLAN topology never affects health status.
+# transparent-proxy: false — no iptables redirect. API port 5001
+# is excluded so nginx receives connections directly.
+# Works for Deployment (random pod names) because Consul Connect uses the
+# ServiceAccount identity, not the pod name, for service registration.
+# ------------------------------------------------------------------------------
+consul:
+  enabled: true
+  url:   "https://consul-server.consul.svc.cluster.local:8501"
+  token: "3fd44018-0b12-1c6c-487b-6ff0062b67aa"
+
+  connectInject: true
+
+  # The name this service is registered under in Consul.
+  serviceName: "admin-backend-service"
+
+  # ServiceAccount — MUST match serviceName (Consul webhook enforces this).
+  serviceAccountName: "admin-backend-service"
+
+  # Availability zone tag written into Consul service metadata.
+  zone: "ZONE-1"
+
+  # API port excluded from Envoy transparent proxy.
+  excludeInboundPorts:  "5001"
+  excludeOutboundPorts: "5001"
+
+# ------------------------------------------------------------------------------
+# Multus / MacVLAN
+# ------------------------------------------------------------------------------
+multus:
+  enabled: true
+  networkAttachmentDefinition: "macvlan-backend-service"
+
+# dnsPolicy — ClusterFirst ensures CoreDNS resolves consul-server DNS
+dnsPolicy: ClusterFirst
+
+# Init container images
+initContainers:
+  fixRouting:
+    image: alpine:3.19
+    imagePullPolicy: IfNotPresent
+
+# ------------------------------------------------------------------------------
+# ALL VALUES BELOW ARE PLACEHOLDERS
+# Real values fetched from Consul KV under admin-backend/ at pod startup.
+# startup.sh writes /app/.env before the Node.js app starts.
+# ------------------------------------------------------------------------------
+app:
+  port:                        "PORT_PLACEHOLDER"
+  host:                        "HOST_PLACEHOLDER"
+  baseUrl:                     "BASE_URL_PLACEHOLDER"
+  appFrontendBaseUrl:          "APP_FRONTEND_BASE_URL_PLACEHOLDER"
+  jwtExpiration:               "JWT_EXPIRATION_PLACEHOLDER"
+  emailServiceEmailId:         "EMAIL_SERVICE_EMAIL_ID_PLACEHOLDER"
+  forgotPasswordExpiryMinutes: "FORGOT_PASSWORD_EXPIRY_MINUTES_PLACEHOLDER"
+  userInviteExpiryDays:        "USER_INVITE_EXPIRY_DAYS_PLACEHOLDER"
+  googleClientId:              "GOOGLE_CLIENT_ID_PLACEHOLDER"
+  googleRedirectUri:           "GOOGLE_REDIRECT_URI_PLACEHOLDER"
+  databaseHost:                "DATABASE_HOST_PLACEHOLDER"
+  databasePort:                "DATABASE_PORT_PLACEHOLDER"
+  databaseName:                "DATABASE_NAME_PLACEHOLDER"
+  databaseUser:                "DATABASE_USER_PLACEHOLDER"
+  databaseUrl:                 "DATABASE_URL_PLACEHOLDER"
+  minioEndpoint:               "MINIO_ENDPOINT_PLACEHOLDER"
+  minioPort:                   "MINIO_PORT_PLACEHOLDER"
+  minioAccessKey:              "MINIO_ACCESS_KEY_PLACEHOLDER"
+  minioUseSsl:                 "MINIO_USE_SSL_PLACEHOLDER"
+  opensearchNode:              "OPENSEARCH_NODE_PLACEHOLDER"
+  opensearchUsername:          "OPENSEARCH_USERNAME_PLACEHOLDER"
+  natsServers:                 "NATS_SERVERS_PLACEHOLDER"
+  natsUser:                    "NATS_USER_PLACEHOLDER"
+  natsStream:                  "NATS_STREAM_PLACEHOLDER"
+  natsPubSubject:              "NATS_PUB_SUBJECT_PLACEHOLDER"
+  natsSubSubject:              "NATS_SUB_SUBJECT_PLACEHOLDER"
+  corsOrigin:                  "CORS_ORIGIN_PLACEHOLDER"
+  logLevel:                    "LOG_LEVEL_PLACEHOLDER"
+  grafanaUrl:                  "GRAFANA_URL_PLACEHOLDER"
+  grafanaUsername:             "GRAFANA_USERNAME_PLACEHOLDER"
+  aesEndpoint:                 "AES_ENDPOINT_PLACEHOLDER"
+  aesSwitchName:               "AES_SWITCH_NAME_PLACEHOLDER"
+  aesUsername:                 "AES_USERNAME_PLACEHOLDER"
+
+# ------------------------------------------------------------------------------
+probes:
+  enabled: false
+  liveness:
+    httpGet:
+      path: /health
+      port: 5001
+    initialDelaySeconds: 60
+    periodSeconds: 10
+  readiness:
+    httpGet:
+      path: /health
+      port: 5001
+    initialDelaySeconds: 30
+    periodSeconds: 5
+
+resources:
+  requests:
+    cpu: "250m"
+    memory: "512Mi"
+  limits:
+    cpu: "700m"
+    memory: "1Gi"
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

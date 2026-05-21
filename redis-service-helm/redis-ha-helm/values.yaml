@@ -1,0 +1,172 @@
+# ==============================================================================
+#  Redis HA Sentinel — values.yaml
+#
+#  Architecture   : 1 Primary  +  2 Replicas  +  3 Sentinels
+#  HA model       : Redis Sentinel  (quorum = 2)
+#  Auth           : Redis 7.x ACL — username + password (aclfile)
+#  Modules        : ReJSON via redis/redis-stack-server (required — PVC has ReJSON data)
+#  Pub/Sub        : notify-keyspace-events "Exg$Klt"
+#                   set in redis.conf AND enforced via CONFIG SET postStart hook
+#                   tcp-keepalive 30 = pub/sub ping/pong
+#  Multus         : Each data pod has its own NAD (existing NADs reused)
+#                   Sentinels: no Multus (eth0 only — Consul/Envoy routes)
+#  Consul         : connect-inject Envoy sidecar (matches MySQL mechanism)
+#                   consul-tag-patcher init container patches Multus IP into
+#                   service-tags / service-meta so routing engine sees LAN IP
+#  Storage        : Reuses existing PVCs — volumeClaimTemplates match names:
+#                     data-redis-primary-0   (15Gi)
+#                     data-redis-replica-1-0 (10Gi)
+#                     data-redis-replica-2-0 (10Gi)
+# ==============================================================================
+
+namespace: redis
+
+# ------------------------------------------------------------------------------
+# Image
+# redis-stack-server: includes ReJSON + RediSearch. Required because existing PVC
+# RDB was written by redis-stack-server and contains ReJSON module data.
+# Switching to plain redis:7.2 causes fatal: "no matching module type ReJSON-RL".
+# ------------------------------------------------------------------------------
+image:
+  redis: "redis/redis-stack-server:7.2.0-v10"
+  pullPolicy: IfNotPresent
+
+# ------------------------------------------------------------------------------
+# Auth — Redis 7.x ACL (username + password via aclfile)
+# requirepass is NOT used alongside aclfile — causes fatal startup error.
+# masterauth is set so replicas authenticate replication to the primary.
+# Sentinel auth-user + auth-pass match the ACL user.
+# ------------------------------------------------------------------------------
+auth:
+  enabled: true
+  username: "admin"
+  password: "Admin@123"
+
+# ------------------------------------------------------------------------------
+# Redis runtime config
+# notifyKeyspaceEvents: applied in redis.conf AND via CONFIG SET postStart.
+# tcpKeepalive: 30s — keeps idle pub/sub connections alive (ping/pong).
+# hz: 15 — higher background task frequency for telecom workloads.
+# pubsubClientOutputBufferLimit: generous limit for busy telecom event channels.
+# ------------------------------------------------------------------------------
+redis:
+  notifyKeyspaceEvents: "ExgKlt"   # $ omitted — written directly in redis.conf and CONFIG SET
+  appendonly: "yes"
+  appendfsync: "everysec"
+  maxmemory: "200mb"
+  maxmemoryPolicy: "allkeys-lru"
+  tcpKeepalive: 30
+  hz: 15
+  pubsubClientOutputBufferLimit: "pubsub 67108864 33554432 60"
+  extraConfig: ""
+
+# ------------------------------------------------------------------------------
+# Sentinel
+# 3 sentinels, quorum 2 — standard production HA.
+# resolve-hostnames + announce-hostnames: critical for FQDN-based failover.
+# After failover Sentinel rewrites its config with the new master FQDN so
+# replicas reconnect by DNS, not stale IP.
+# ------------------------------------------------------------------------------
+sentinel:
+  replicas: 3
+  port: 26379
+  masterName: "mymaster"
+  quorum: 2
+  downAfterMs: 5000
+  failoverTimeout: 10000
+  parallelSyncs: 1
+
+# ------------------------------------------------------------------------------
+# Multus / MacVLAN — reuse existing NADs (already in redis namespace)
+# Each data pod has a dedicated NAD. Sentinels use eth0 only.
+# ------------------------------------------------------------------------------
+multus:
+  primary:
+    enabled: true
+    nadName: "macvlan-redis-primary"
+  replica1:
+    enabled: true
+    nadName: "macvlan-redis-replica1"
+  replica2:
+    enabled: true
+    nadName: "macvlan-redis-replica2"
+  sentinel:
+    enabled: false
+    nadName: ""
+
+# ------------------------------------------------------------------------------
+# Consul — connect-inject Envoy sidecar (same mechanism as MySQL)
+# excludeInboundPorts / excludeOutboundPorts: bypass Envoy for Redis ports so
+# Redis replication, Sentinel gossip, and Multus LAN traffic are direct.
+# CRITICAL: serviceAccountName MUST equal serviceName (Consul Connect enforces).
+# ------------------------------------------------------------------------------
+consul:
+  enabled: true
+  url: "https://consul-server.consul.svc.cluster.local:8501"
+  token: "693c91b6-88d9-87b2-3331-e6025c8f2cb8"
+  serviceName: "redis-service"
+  serviceAccountName: "redis-service"
+  zone: "ZONE-1"
+  excludeInboundPorts:  "6379,26379"
+  excludeOutboundPorts: "6379,26379"
+
+# ------------------------------------------------------------------------------
+# Storage — sizes match existing PVCs exactly so Kubernetes binds to them.
+# Do NOT change sizes — PVC names are derived from StatefulSet name + "data":
+#   redis-primary   → data-redis-primary-0   (15Gi)
+#   redis-replica-1 → data-redis-replica-1-0 (10Gi)
+#   redis-replica-2 → data-redis-replica-2-0 (10Gi)
+# ------------------------------------------------------------------------------
+storage:
+  storageClass: "longhorn-redis"
+  primary:
+    size: "15Gi"
+  replica:
+    size: "10Gi"
+
+# ------------------------------------------------------------------------------
+# Resources
+# Primary: 2 CPU (handles writes + replication)
+# Replicas: 1 CPU each
+# Sentinels: lightweight — 500m memory
+# ------------------------------------------------------------------------------
+resources:
+  primary:
+    requests:
+      cpu: "2000m"
+      memory: "3Gi"
+    limits:
+      cpu: "2000m"
+      memory: "3Gi"
+  replica:
+    requests:
+      cpu: "1000m"
+      memory: "2Gi"
+    limits:
+      cpu: "1000m"
+      memory: "2Gi"
+  sentinel:
+    requests:
+      cpu: "100m"
+      memory: "500Mi"
+    limits:
+      cpu: "100m"
+      memory: "500Mi"
+
+# ------------------------------------------------------------------------------
+# Probes
+# Disabled by default — enable after initial deployment validation.
+# Liveness checks PING; readiness checks role (master / slave).
+# ------------------------------------------------------------------------------
+probes:
+  enabled: false
+  liveness:
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 5
+  readiness:
+    initialDelaySeconds: 15
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3

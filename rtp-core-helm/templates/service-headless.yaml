@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: rtpengine-headless
+  namespace: {{ .Values.namespace }}
+spec:
+  clusterIP: None
+  selector:
+    app: rtp-core
+  ports:
+    - name: ng
+      port: {{ .Values.ports.ng }}
+      protocol: UDP

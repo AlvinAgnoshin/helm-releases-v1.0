@@ -1,0 +1,16 @@
+mysql-cluster deployed successfully
+
+Consul registration model: connect-inject (Envoy sidecar)
+  - Health checks run over eth0 (pod IP) via Envoy — stable reachability
+  - MySQL traffic (3306, 33061) bypasses Envoy (transparent-proxy: false)
+  - Consul service-meta carries MULTUS_IP (192.168.x.x) only
+
+Verify Envoy sidecars are running (pods should show 2/2):
+  kubectl get pods -n {{ include "mysql.namespace" . }} -o wide
+
+Verify Consul service-meta has MacVLAN IPs (not pod IPs):
+  consul catalog service mysql-service | jq '.[].ServiceMeta'
+
+Check routing in a pod:
+  kubectl exec -it mysql-cluster-primary-0 -n {{ include "mysql.namespace" . }} \
+    -c mysql -- ip route show

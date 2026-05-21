@@ -1,0 +1,191 @@
+name: sbc-core
+namespace: kamailio
+
+image:
+  repository: agnocon/agnoshinimages
+  tag: sbc-core-staging-v1.0.0
+  pullPolicy: Always
+
+imagePullSecrets:
+  - name: regcred
+
+replicaCount: 2
+
+service:
+  name: kamailio-dmq
+  ports:
+    sipUdp:
+      port: 5060
+      protocol: UDP
+    sipTcp:
+      port: 5060
+      protocol: TCP
+    sipTlsWss:
+      port: 5061
+      protocol: TCP
+    dmq:
+      port: 5062
+      protocol: UDP
+
+# ── Multus per-pod multi-interface config ─────────────────────────────────────
+#
+# v1.1 introduces per-pod interface configuration.
+# Each entry in multus.pods[] corresponds to a StatefulSet pod ordinal:
+#   pods[0] → sbc-core-0
+#   pods[1] → sbc-core-1
+#
+# Per-pod NAD naming convention:
+#   privateInterfaceNamePrefix-pod<N>          (private interface for pod N)
+#   publicInterfaceNamePrefix-pod<N>           (public interface 1 for pod N)
+#   publicInterfaceNamePrefix-pod<N>-pub<M>    (public interface M≥2 for pod N)
+#
+# Example — replicaCount: 2, 1 private + 1 public each:
+#   NADs created:
+#     macvlan-sbc-core-private-pod0      (net1 for pod-0)
+#     macvlan-sbc-core-public-pod0       (net2 for pod-0)
+#     macvlan-sbc-core-private-pod1      (net1 for pod-1)
+#     macvlan-sbc-core-public-pod1       (net2 for pod-1)
+#
+# Interface enable/disable per pod:
+#   privateInterface.enabled: true/false  — attach private MacVLAN NIC
+#   publicInterface.enabled:  true/false  — attach public MacVLAN NIC(s)
+#
+# The pod selects its own NADs at runtime via ordinal injection (POD_ORDINAL
+# env var) — the fix-routing and consul-tag-patcher init containers read only
+# the interfaces actually attached to their pod.
+#
+multus:
+  enabled: true
+
+  # Host NIC that all MacVLAN interfaces are carved from.
+  masterInterface: ens34
+
+  # Prefix for private NAD names — suffixed with -pod<N> per pod.
+  privateInterfaceNamePrefix: macvlan-sbc-core-private
+
+  # Prefix for public NAD names — suffixed with -pod<N>[-pub<M>] per pod.
+  publicInterfaceNamePrefix: macvlan-sbc-core-public
+
+  # Per-pod interface configuration.
+  # List length must match replicaCount.
+  # pods[0] → sbc-core-0, pods[1] → sbc-core-1, etc.
+  pods:
+    # ── Pod 0 (sbc-core-0) ───────────────────────────────────────────────────
+    - privateInterface:
+        enabled: true
+        ipam:
+          rangeStart: "192.168.9.60"
+          rangeEnd:   "192.168.9.60"
+          range:      "192.168.9.0/24"
+          gateway:    "192.168.9.1"
+
+      publicInterface:
+        enabled: false
+        # List: one entry = 1 public NIC; two entries = 2 public NICs, etc.
+        ipam:
+          - rangeStart: "192.168.9.62"
+            rangeEnd:   "192.168.9.62"
+            range:      "192.168.9.0/24"
+            gateway:    "192.168.9.1"
+          # Uncomment to add a second public IP for pod-0:
+          # - rangeStart: "192.168.9.63"
+          #   rangeEnd:   "192.168.9.63"
+          #   range:      "192.168.9.0/24"
+          #   gateway:    "192.168.9.1"
+
+    # ── Pod 1 (sbc-core-1) ───────────────────────────────────────────────────
+    - privateInterface:
+        enabled: true
+        ipam:
+          rangeStart: "192.168.9.61"
+          rangeEnd:   "192.168.9.61"
+          range:      "192.168.9.0/24"
+          gateway:    "192.168.9.1"
+
+      publicInterface:
+        enabled: false
+        ipam:
+          - rangeStart: "192.168.9.64"
+            rangeEnd:   "192.168.9.64"
+            range:      "192.168.9.0/24"
+            gateway:    "192.168.9.1"
+          # Uncomment to add a second public IP for pod-1:
+          # - rangeStart: "192.168.9.65"
+          #   rangeEnd:   "192.168.9.65"
+          #   range:      "192.168.9.0/24"
+          #   gateway:    "192.168.9.1"
+
+consul:
+  enabled: true
+
+  url:   "https://consul-server.consul.svc.cluster.local:8501"
+  token: "693c91b6-88d9-87b2-3331-e6025c8f2cb8"
+
+  connectService: sbc-core
+  serviceAccountName: sbc-core
+  zone: ZONE-1
+
+  excludeInboundPorts:  "5060,5061,5062"
+  excludeOutboundPorts: "5060,5061,5062"
+
+kamailio:
+  debug: 3
+  children: 8
+  tcpConnectionLifetime: 3605
+  tcpMaxConnections: 2048
+  sip:
+    udpPort: 5060
+    tcpPort: 5060
+    tlsPort: 5061
+  dmq:
+    enabled: true
+    port: 5062
+
+dnsPolicy: ClusterFirst
+
+# resources:
+#   requests:
+#     cpu: "2"
+#     memory: 1Gi
+#   limits:
+#     cpu: "2500m"
+#     memory: 1536Mi
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 512Mi
+  limits:
+    cpu: "1250m"
+    memory: 768Mi
+
+securityContext:
+  capabilities:
+    add:
+      - NET_ADMIN
+
+initContainers:
+  fixRouting:
+    image: alpine:3.19
+    imagePullPolicy: IfNotPresent
+  waitForNetwork:
+    image: busybox:1.35
+    imagePullPolicy: IfNotPresent
+    waitTimeout: 30
+    checkInterval: 2
+
+startup:
+  sleepBeforeStart: 5
+  fallbackIP: "0.0.0.0"
+
+configMap:
+  name: kamailio-conf-dmq
+  mountPath: /etc/kamailio
+
+volumes:
+  tmpConfig:
+    enabled: true
+    mountPath: /tmp
+
+existingSecrets:
+  tls: kamailio-tls-hv-secret

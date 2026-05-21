@@ -1,0 +1,225 @@
+# ==============================================================================
+# LiveKit Helm — values.yaml
+# Namespace : livekit
+#
+# Networking model (identical to fs-core / sbc-core):
+#   eth0  — pod network (cluster traffic, Consul registration, Envoy sidecar)
+#   net1  — Multus MacVLAN (LAN clients reach LiveKit on 192.168.9.20-24)
+#
+# Consul mechanism:
+#   connect-inject: true   — Consul injects Envoy sidecar over eth0
+#   transparent-proxy: false — Envoy NEVER intercepts SIP/RTC/Redis ports
+#   consul-tag-patcher init container writes the live net1 (MacVLAN) IP into
+#   pod annotations before Consul Connect reads them → service-meta shows the
+#   correct LAN-reachable IP, never the ephemeral eth0 pod IP.
+#   fix-routing init container sets table 100 (Envoy probe fix) and table 200
+#   (LAN ↔ net1 policy routing) so every reply packet exits via net1.
+# ==============================================================================
+
+global:
+  namespace: livekit
+
+# ─── Image Pull Secret ────────────────────────────────────────────────────────
+imagePullSecrets:
+  useExisting: true
+  existingSecretName: "regcred"
+
+# ─── Macvlan network attachment definitions ───────────────────────────────────
+# name : Multus NAD name — used in k8s.v1.cni.cncf.io/networks annotation
+# ip   : Static MacVLAN IP assigned by whereabouts — used in app configs
+#        (redis address, ws_url). These IPs are stable; whereabouts pins
+#        range_start == range_end so they never drift.
+macvlan:
+  server:
+    name: macvlan-livekit-server-20
+    ip:   "192.168.9.20"
+  sip:
+    name: macvlan-livekit-sip-21
+    ip:   "192.168.9.21"
+  egress:
+    name: macvlan-livekit-egress-22
+    ip:   "192.168.9.22"
+  ingress:
+    name: macvlan-livekit-ingress-23
+    ip:   "192.168.9.23"
+  redis:
+    name: macvlan-livekit-redis-24
+    ip:   "192.168.9.24"
+
+# ─── LAN routing ──────────────────────────────────────────────────────────────
+# CIDR of the physical LAN segment reachable via net1 (MacVLAN).
+# Used by fix-routing init container to build policy routing table 200.
+# Table 200 guarantees that every packet arriving from the LAN on net1
+# is replied to via net1 (correct source IP) — not via eth0 (wrong source IP).
+networking:
+  lanCIDR: "192.168.9.0/24"
+
+# ─── Consul ───────────────────────────────────────────────────────────────────
+# CRITICAL: each component's serviceAccountName MUST equal its connectService.
+# Consul webhook enforces ServiceAccount name == connect-service annotation.
+consul:
+  enabled: true
+  url:   "https://consul-server.consul.svc.cluster.local:8501"
+  token: "693c91b6-88d9-87b2-3331-e6025c8f2cb8"
+  zone:  ZONE-1
+
+  server:
+    connectService:     livekit-server
+    serviceAccountName: livekit-server
+    excludeInboundPorts:  "7880,50000"
+    excludeOutboundPorts: "7880,50000"
+
+  sip:
+    connectService:     livekit-sip
+    serviceAccountName: livekit-sip
+    excludeInboundPorts:  "5060"
+    excludeOutboundPorts: "5060"
+
+  egress:
+    connectService:     livekit-egress
+    serviceAccountName: livekit-egress
+    excludeInboundPorts:  "7881"
+    excludeOutboundPorts: "7881"
+
+  ingress:
+    connectService:     livekit-ingress
+    serviceAccountName: livekit-ingress
+    excludeInboundPorts:  "7882"
+    excludeOutboundPorts: "7882"
+
+  redis:
+    connectService:     livekit-redis
+    serviceAccountName: livekit-redis
+    excludeInboundPorts:  "6379"
+    excludeOutboundPorts: "6379"
+
+# ─── Init containers ──────────────────────────────────────────────────────────
+# alpine:3.19 — ships real iproute2. busybox ip silently ignores
+# `ip rule add` and `ip route add table N` — do NOT substitute busybox here.
+initContainers:
+  fixRouting:
+    image: alpine:3.19
+    imagePullPolicy: IfNotPresent
+  waitForNetwork:
+    image: busybox:1.35
+    imagePullPolicy: IfNotPresent
+    waitTimeout: 30
+    checkInterval: 2
+
+# ─── Security context (applied to every main container) ───────────────────────
+# NET_ADMIN is required by fix-routing init container (ip route / ip rule).
+securityContext:
+  capabilities:
+    add:
+      - NET_ADMIN
+
+# ─── LiveKit Server ───────────────────────────────────────────────────────────
+livekit:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: livekit/livekit-server
+    tag: latest
+    pullPolicy: Always
+  resources:
+    requests:
+      memory: "256Mi"
+      cpu: "250m"
+    limits:
+      memory: "1Gi"
+      cpu: "1000m"
+  config:
+    port: 7880
+    rtc:
+      portRangeStart: 50000
+      portRangeEnd: 60000
+      useExternalIp: false
+    keys:
+      devkey: WMRA7MHNcN0IRiCTFUol4EVes4Ocd81m2dfE8CnvkCk=
+    logging:
+      level: debug
+    room:
+      autoCreate: true
+      emptyTimeout: 300
+      maxParticipants: 100
+
+# ─── SIP ──────────────────────────────────────────────────────────────────────
+sip:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: livekit/sip
+    tag: latest
+    pullPolicy: Always
+  resources:
+    requests:
+      memory: "256Mi"
+      cpu: "200m"
+    limits:
+      memory: "1Gi"
+      cpu: "1000m"
+  config:
+    apiKey: devkey
+    floodProtection:
+      enabled: false
+    rateLimits:
+      invitesPerMinute: 1000
+      invitesBurst: 1000
+    inbound:
+      defaultContext: "public"
+      listen: "0.0.0.0:5060"
+
+# ─── Egress ───────────────────────────────────────────────────────────────────
+egress:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: livekit/egress
+    tag: latest
+    pullPolicy: Always
+  resources:
+    requests:
+      memory: "256Mi"
+      cpu: "200m"
+    limits:
+      memory: "1Gi"
+      cpu: "1000m"
+  config:
+    apiKey: devkey
+
+# ─── Ingress ──────────────────────────────────────────────────────────────────
+ingress:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: livekit/ingress
+    tag: latest
+    pullPolicy: Always
+  resources:
+    requests:
+      memory: "128Mi"
+      cpu: "100m"
+    limits:
+      memory: "512Mi"
+      cpu: "500m"
+  config:
+    apiKey: devkey
+
+# ─── Redis ────────────────────────────────────────────────────────────────────
+redis:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: redis
+    tag: latest
+    pullPolicy: Always
+  resources:
+    requests:
+      memory: "128Mi"
+      cpu: "50m"
+    limits:
+      memory: "256Mi"
+      cpu: "200m"
+
+# ─── Shared API secret ────────────────────────────────────────────────────────
+apiSecret: WMRA7MHNcN0IRiCTFUol4EVes4Ocd81m2dfE8CnvkCk=

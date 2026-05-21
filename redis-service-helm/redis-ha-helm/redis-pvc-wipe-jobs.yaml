@@ -1,0 +1,66 @@
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: redis-pvc-wipe-primary
+  namespace: redis
+spec:
+  ttlSecondsAfterFinished: 60
+  template:
+    spec:
+      restartPolicy: Never
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: data-redis-primary-0
+      containers:
+        - name: wipe
+          image: alpine:3.19
+          command: ["sh", "-c", "rm -rfv /data/* && echo '=== PRIMARY PVC WIPED ==='"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: redis-pvc-wipe-replica1
+  namespace: redis
+spec:
+  ttlSecondsAfterFinished: 60
+  template:
+    spec:
+      restartPolicy: Never
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: data-redis-replica-1-0
+      containers:
+        - name: wipe
+          image: alpine:3.19
+          command: ["sh", "-c", "rm -rfv /data/* && echo '=== REPLICA-1 PVC WIPED ==='"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: redis-pvc-wipe-replica2
+  namespace: redis
+spec:
+  ttlSecondsAfterFinished: 60
+  template:
+    spec:
+      restartPolicy: Never
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: data-redis-replica-2-0
+      containers:
+        - name: wipe
+          image: alpine:3.19
+          command: ["sh", "-c", "rm -rfv /data/* && echo '=== REPLICA-2 PVC WIPED ==='"]
+          volumeMounts:
+            - name: data
+              mountPath: /data

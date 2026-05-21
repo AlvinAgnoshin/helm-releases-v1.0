@@ -1,0 +1,59 @@
+{{- if .Values.consul.enabled }}
+# ==============================================================================
+# RBAC — one ServiceAccount + Role + RoleBinding per LiveKit component.
+# ServiceAccount name MUST match consul.hashicorp.com/connect-service.
+# Consul's webhook enforces: ServiceAccount name == connect-service value.
+# The consul-tag-patcher init container needs pods/get + pods/patch.
+# ==============================================================================
+
+{{- $components := list
+  (dict "name" "livekit-server"  "sa" .Values.consul.server.serviceAccountName)
+  (dict "name" "livekit-sip"     "sa" .Values.consul.sip.serviceAccountName)
+  (dict "name" "livekit-egress"  "sa" .Values.consul.egress.serviceAccountName)
+  (dict "name" "livekit-ingress" "sa" .Values.consul.ingress.serviceAccountName)
+  (dict "name" "livekit-redis"   "sa" .Values.consul.redis.serviceAccountName)
+}}
+
+{{- range $components }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .sa }}
+  namespace: {{ $.Values.global.namespace }}
+  labels:
+    {{- include "livekit.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ .name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .sa }}-patch-pods
+  namespace: {{ $.Values.global.namespace }}
+  labels:
+    {{- include "livekit.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ .name }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .sa }}-patch-pods
+  namespace: {{ $.Values.global.namespace }}
+  labels:
+    {{- include "livekit.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ .name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .sa }}-patch-pods
+subjects:
+  - kind: ServiceAccount
+    name: {{ .sa }}
+    namespace: {{ $.Values.global.namespace }}
+{{- end }}
+
+{{- end }}

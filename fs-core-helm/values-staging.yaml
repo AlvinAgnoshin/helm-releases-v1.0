@@ -1,0 +1,193 @@
+# ==============================================================================
+# FreeSWITCH Helm — Staging Values
+# Namespace  : freeswitch
+# MacVLAN    : macvlan-fs-core  (IPs assigned by NAD)
+# Consul     : connect-inject: true — Envoy sidecar, health checks via eth0.
+#              transparent-proxy: false + excludeInboundPorts — SIP/ESL/WSS
+#              traffic bypasses Envoy entirely. Same mechanism as SBC (Kamailio).
+# fix-routing: busybox:1.36 — direct route del (no subshell), table 200 for multi-node ESL.
+#              Policy routing table 100 fixes Envoy readiness probe 1/2 issue.
+# consul-tag-patcher: patches pod annotations so real Multus IP appears in
+#              service-meta for routing engine lookup.
+# ==============================================================================
+
+name: fs-core
+namespace: freeswitch
+
+replicaCount: 2
+
+image:
+  repository: agnocon/agnoshinimages
+  tag: fs-core-staging-http-cache-v1.1.0
+  pullPolicy: Always
+
+imagePullSecrets:
+  - name: regcred
+
+# ─── Consul Registration ──────────────────────────────────────────────────────
+# connect-inject: true — Consul injects Envoy sidecar, registers via eth0.
+# Health checks never touch MacVLAN IPs → works on any node.
+# transparent-proxy: false + excludeInboundPorts — SIP/ESL/WSS traffic
+# bypasses Envoy entirely. Same proven mechanism as the SBC (Kamailio) chart.
+# CRITICAL: serviceAccountName MUST equal connectService.
+consul:
+  enabled: true
+  url:   "https://consul-server.consul.svc.cluster.local:8501"
+  token: "693c91b6-88d9-87b2-3331-e6025c8f2cb8"
+  connectService: "fs-core"
+  serviceName: "fs-core"
+  serviceAccountName: "fs-core"
+  zone: "ZONE-1"
+  # All FreeSWITCH ports excluded from Envoy transparent proxy.
+  # Envoy only listens on port 20000 (kubelet health probe over eth0).
+  excludeInboundPorts:  "5060,5080,8021,7443,8085"
+  excludeOutboundPorts: "5060,5080,8021,7443,8085"
+
+# ─── Multus MacVLAN ───────────────────────────────────────────────────────────
+multus:
+  enabled: true
+  networkName: "macvlan-fs-core"
+
+# ─── Init containers ──────────────────────────────────────────────────────────
+initContainers:
+  fixRouting:
+    # busybox:1.36 — proven working pattern (no set -e issues)
+    image: busybox:1.36
+    imagePullPolicy: IfNotPresent
+  waitForNetwork:
+    image: busybox:1.35
+    imagePullPolicy: IfNotPresent
+    waitTimeout: 30
+    checkInterval: 2
+
+# ─── DNS ──────────────────────────────────────────────────────────────────────
+# dnsPolicy: None + dnsConfig hardcodes CoreDNS directly in /etc/resolv.conf.
+# This ensures DNS queries go to 10.96.0.10 via eth0 regardless of routing,
+# which is critical on multi-node where net1 default route can hijack DNS.
+# Mirrors the proven old (single-node) helm chart pattern.
+dnsPolicy: None
+dnsConfig:
+  nameservers:
+    - 10.96.0.10
+  searches:
+    - freeswitch.svc.cluster.local
+    - svc.cluster.local
+    - cluster.local
+  options:
+    - name: ndots
+      value: "5"
+    - name: use-vc
+
+# ─── FreeSWITCH Ports ─────────────────────────────────────────────────────────
+freeswitch:
+  ports:
+    sip:
+      port: 5060
+      protocol: UDP
+    sipAlt:
+      port: 5080
+      protocol: UDP
+    esl:
+      port: 8021
+      protocol: TCP
+    wss:
+      port: 7443
+      protocol: TCP
+
+# ─── Service ──────────────────────────────────────────────────────────────────
+service:
+  name: fs-core
+  enabled: true
+  type: ClusterIP
+  ports:
+    sip:
+      port: 5060
+      protocol: UDP
+    sipAlt:
+      port: 5080
+      protocol: UDP
+    esl:
+      port: 8021
+      protocol: TCP
+    wss:
+      port: 7443
+      protocol: TCP
+
+# ─── StatefulSet ──────────────────────────────────────────────────────────────
+statefulset:
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  terminationGracePeriodSeconds: 15
+
+# ─── Security Context ─────────────────────────────────────────────────────────
+securityContext:
+  privileged: true
+  capabilities:
+    add:
+      - NET_ADMIN
+      - NET_RAW
+  runAsUser: 0
+  runAsGroup: 0
+  allowPrivilegeEscalation: true
+# ─── Persistence ──────────────────────────────────────────────────────────────
+persistence:
+  enabled: false
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  size: 10Gi
+  mountPath: /usr/local/freeswitch
+
+# ─── ConfigMap ────────────────────────────────────────────────────────────────
+configMap:
+  name: fs-core-startup
+  mountPath: /configs
+
+# ─── Admin Backend TLS ──────────────────────────────────────────────────────
+adminBackend:
+  tlsSecretName: admin-backend-service-tls
+  tlsCertMountPath: /etc/truststore/certs/admin-backend-service.crt
+  tlsCertSubPath: admin-backend-service.crt
+
+# ─── Resources ────────────────────────────────────────────────────────────────
+#-----test-1 set
+#resources:
+#  requests:
+#    cpu: "1"
+#    memory: 1Gi
+#  limits:
+#    cpu: "1500m"
+#    memory: 1536Mi
+
+#-----test-2 set
+#resources:
+#  requests:
+#    cpu: "4"
+#    memory: "4Gi"
+#  limits:
+#    cpu: "4500m"
+#    memory: "4608Mi"
+
+#-----test-3 set
+#resources:
+#  requests:
+#    cpu: "10"
+#    memory: "7Gi"
+#  limits:
+#    cpu: "15"
+#    memory: "7656Mi"
+
+resources:
+  requests:
+    cpu: "5"
+    memory: "3584Mi"
+  limits:
+    cpu: "7.5"
+    memory: "3828Mi"
+
+labels: {}
+annotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: []
+env: []

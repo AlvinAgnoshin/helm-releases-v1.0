@@ -1,0 +1,49 @@
+╔══════════════════════════════════════════════════════════════════════╗
+║         Redis HA Sentinel — deployed successfully                    ║
+╚══════════════════════════════════════════════════════════════════════╝
+
+Architecture
+  redis-primary-0       → Redis master   (2 CPU / 512Mi)
+  redis-replica-1-0     → Redis replica  (1 CPU / 512Mi)
+  redis-replica-2-0     → Redis replica  (1 CPU / 512Mi)
+  redis-sentinel-{0,1,2}→ Sentinel x3   (100m / 500Mi) quorum=2
+
+Verify pods
+  kubectl get pods -n {{ include "redis.namespace" . }}
+
+Check replication
+  kubectl exec -n {{ include "redis.namespace" . }} redis-primary-0 -- \
+    redis-cli --user {{ .Values.auth.username }} -a {{ .Values.auth.password }} \
+    --no-auth-warning INFO replication
+
+Discover current master via Sentinel
+  kubectl exec -n {{ include "redis.namespace" . }} redis-sentinel-0 -- \
+    redis-cli -p 26379 \
+    SENTINEL get-master-addr-by-name {{ .Values.sentinel.masterName }}
+
+Check keyspace notifications active
+  kubectl exec -n {{ include "redis.namespace" . }} redis-primary-0 -- \
+    redis-cli --user {{ .Values.auth.username }} -a {{ .Values.auth.password }} \
+    --no-auth-warning CONFIG GET notify-keyspace-events
+
+Test pub/sub (two terminals)
+  # Terminal 1 — subscriber:
+  kubectl exec -it -n {{ include "redis.namespace" . }} redis-primary-0 -- \
+    redis-cli --user {{ .Values.auth.username }} -a {{ .Values.auth.password }} \
+    --no-auth-warning SUBSCRIBE __keyevent@0__:set
+  # Terminal 2 — publisher:
+  kubectl exec -n {{ include "redis.namespace" . }} redis-primary-0 -- \
+    redis-cli --user {{ .Values.auth.username }} -a {{ .Values.auth.password }} \
+    --no-auth-warning SET testkey hello
+
+Failover test (kill primary → Sentinel elects replica in ~5–10s)
+  kubectl delete pod redis-primary-0 -n {{ include "redis.namespace" . }}
+  kubectl exec -n {{ include "redis.namespace" . }} redis-sentinel-0 -- \
+    redis-cli -p 26379 SENTINEL get-master-addr-by-name {{ .Values.sentinel.masterName }}
+
+Consul registration check
+  # Verify Multus IP in service-meta (should NOT be "pending")
+  kubectl get pod redis-primary-0 -n {{ include "redis.namespace" . }} \
+    -o jsonpath='{.metadata.annotations.consul\.hashicorp\.com/service-meta-multus_ip}'
+
+See README.md for full failure test procedures.

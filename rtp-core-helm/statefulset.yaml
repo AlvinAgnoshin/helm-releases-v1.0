@@ -1,0 +1,107 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rtp-core
+  namespace: {{ .Values.namespace }}
+spec:
+  serviceName: rtpengine-headless
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: rtp-core
+  template:
+    metadata:
+      labels:
+        app: rtp-core
+      annotations:
+        # ── Multus MacVLAN secondary NIC (net1 = 192.168.9.x) ───────────────
+        {{- if .Values.multus.enabled }}
+        k8s.v1.cni.cncf.io/networks: {{ .Values.multus.networkName | quote }}
+        {{- end }}
+        # ── Consul Connect (Envoy sidecar) ───────────────────────────────────
+        # connect-inject: true  → Envoy handles health-checks over eth0 (pod IP).
+        # transparent-proxy: false → NO iptables redirect. RTPEngine's raw UDP
+        #   sockets (NG:2223, RTP:10000-20000) bypass Envoy completely. Envoy
+        #   only manages its own listener (port 20000 / readiness probe).
+        # excludeInbound/OutboundPorts: belt-and-suspenders in case transparent-
+        #   proxy is accidentally enabled cluster-wide.
+        # Service metadata carries MULTUS_IP only — pod IP is NEVER written here.
+        {{- if .Values.consul.enabled }}
+        consul.hashicorp.com/connect-inject:                              "true"
+        consul.hashicorp.com/connect-service:                             "rtp-core"
+        consul.hashicorp.com/transparent-proxy:                           "false"
+        consul.hashicorp.com/transparent-proxy-exclude-inbound-ports:     "2223,10000,20000"
+        consul.hashicorp.com/transparent-proxy-exclude-outbound-ports:    "2223,10000,20000"
+        # Placeholder — consul-tag-patcher init container overwrites with live MacVLAN IP.
+        # ONLY multus_ip is stored here. Pod IP annotation is deliberately absent.
+        consul.hashicorp.com/service-meta-multus_ip:   "pending"
+        consul.hashicorp.com/service-meta-multus_net:  {{ .Values.multus.networkName | quote }}
+        consul.hashicorp.com/service-meta-zone:        {{ .Values.consul.zone | quote }}
+        # Observability only — not used for routing
+        rtp.agnoshin.io/multus-ip:   "pending"
+        rtp.agnoshin.io/registered:  "false"
+        {{- end }}
+    spec:
+      serviceAccountName: rtp-core
+      imagePullSecrets:
+{{ toYaml .Values.imagePullSecrets | indent 8 }}
+      terminationGracePeriodSeconds: 15
+
+      initContainers:
+        {{- if and .Values.multus.enabled .Values.consul.enabled }}
+        # ── Step 1: fix-routing ──────────────────────────────────────────────
+        # Removes the stray default route macvlan IPAM adds on net1 (192.168.9.1).
+        # Without this, ALL cluster traffic (DNS, K8s API, Consul) is hijacked
+        # and the pod cannot reach consul-connect-inject-init.
+        # After this: 192.168.9.x is fully pingable from LAN, eth0 handles cluster.
+        {{- include "rtpengine.fixRouting" . | nindent 8 }}
+
+        # ── Step 2: consul-tag-patcher ───────────────────────────────────────
+        # Detects the live MacVLAN IP (192.168.9.x) and patches Consul service-meta.
+        # Pod IP (10.244.x.x) is NEVER written — only the LAN-routable IP.
+        {{- include "rtpengine.consulTagPatcher" . | nindent 8 }}
+        {{- end }}
+
+      containers:
+        # ── RTPEngine ──────────────────────────────────────────────────────────
+        # listen-ng = 0.0.0.0:2223  → Kamailio connects via 192.168.9.x:2223
+        # interface = net1          → RTP media bound to MacVLAN IP (FIX for audio)
+        - name: rtpengine
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/usr/bin/rtpengine"]
+          args:
+            - "--config-file=/etc/rtpengine/rtpengine.conf"
+            - "--foreground"
+            - "--log-stderr"
+          ports:
+            - name: ng
+              containerPort: {{ .Values.ports.ng }}
+              protocol: UDP
+            - name: rtp-start
+              containerPort: {{ .Values.ports.rtpStart }}
+              protocol: UDP
+            - name: rtp-end
+              containerPort: {{ .Values.ports.rtpEnd }}
+              protocol: UDP
+          securityContext:
+            privileged: {{ .Values.securityContext.privileged }}
+            capabilities:
+              add:
+{{ toYaml .Values.securityContext.capabilities | indent 16 }}
+          livenessProbe:
+            exec:
+              command: [sh, -c, "pgrep -x rtpengine > /dev/null"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: rtpengine-conf
+              mountPath: /etc/rtpengine/rtpengine.conf
+              subPath: rtpengine.conf
+
+      volumes:
+        - name: rtpengine-conf
+          configMap:
+            name: rtpengine-conf

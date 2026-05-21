@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.service.name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "kamailio-dmq.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "kamailio-dmq.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: sip-udp
+      port: {{ .Values.service.ports.sipUdp.port }}
+      protocol: {{ .Values.service.ports.sipUdp.protocol }}
+    - name: sip-tcp
+      port: {{ .Values.service.ports.sipTcp.port }}
+      protocol: {{ .Values.service.ports.sipTcp.protocol }}
+    - name: sip-tls-wss
+      port: {{ .Values.service.ports.sipTlsWss.port }}
+      protocol: {{ .Values.service.ports.sipTlsWss.protocol }}
+    - name: dmq
+      port: {{ .Values.service.ports.dmq.port }}
+      protocol: {{ .Values.service.ports.dmq.protocol }}

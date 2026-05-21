@@ -1,0 +1,110 @@
+{{- if .Values.egress.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "livekit.fullname" . }}-egress
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- $c := dict "component" "egress" }}
+    {{- include "livekit.componentLabels" (merge $c .) | nindent 4 }}
+spec:
+  replicas: {{ .Values.egress.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "livekit.componentSelectorLabels" (merge $c .) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "livekit.componentSelectorLabels" (merge $c .) | nindent 8 }}
+      annotations:
+        k8s.v1.cni.cncf.io/networks: {{ .Values.macvlan.egress.name | quote }}
+        {{- if .Values.consul.enabled }}
+        consul.hashicorp.com/connect-inject:         "true"
+        consul.hashicorp.com/transparent-proxy:      "false"
+        consul.hashicorp.com/connect-service:        {{ .Values.consul.egress.connectService | quote }}
+        consul.hashicorp.com/transparent-proxy-exclude-inbound-ports:  {{ .Values.consul.egress.excludeInboundPorts | quote }}
+        consul.hashicorp.com/transparent-proxy-exclude-outbound-ports: {{ .Values.consul.egress.excludeOutboundPorts | quote }}
+        consul.hashicorp.com/service-meta-multus_ip:   "pending"
+        consul.hashicorp.com/service-meta-multus_name: {{ .Values.macvlan.egress.name | quote }}
+        consul.hashicorp.com/service-meta-zone:        {{ .Values.consul.zone | quote }}
+        consul.hashicorp.com/service-meta-role:        "livekit-egress"
+        {{- end }}
+    spec:
+      {{- if .Values.consul.enabled }}
+      serviceAccountName: {{ .Values.consul.egress.serviceAccountName }}
+      {{- end }}
+      {{- if .Values.imagePullSecrets.useExisting }}
+      imagePullSecrets:
+        - name: {{ .Values.imagePullSecrets.existingSecretName }}
+      {{- end }}
+      dnsPolicy: None
+      dnsConfig:
+        nameservers:
+          - 10.96.0.10
+        searches:
+          - {{ .Values.global.namespace }}.svc.cluster.local
+          - svc.cluster.local
+          - cluster.local
+        options:
+          - name: ndots
+            value: "5"
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        {{- include "livekit.fixRouting" . | nindent 8 }}
+        {{- if .Values.consul.enabled }}
+        {{- include "livekit.consulTagPatcher" (dict "nadName" .Values.macvlan.egress.name "port" "7881" "svcName" .Values.consul.egress.connectService "role" "livekit-egress" "ctx" .) | nindent 8 }}
+        {{- end }}
+        - name: wait-for-network
+          image: {{ .Values.initContainers.waitForNetwork.image }}
+          imagePullPolicy: {{ .Values.initContainers.waitForNetwork.imagePullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              for i in $(seq 1 {{ .Values.initContainers.waitForNetwork.waitTimeout }}); do
+                if ip addr show | grep -E "net1|eth1"; then
+                  echo "[wait-for-network] Multus interface found"; ip addr show; exit 0
+                fi
+                echo "[wait-for-network] Attempt $i — waiting {{ .Values.initContainers.waitForNetwork.checkInterval }}s..."
+                sleep {{ .Values.initContainers.waitForNetwork.checkInterval }}
+              done
+              echo "[wait-for-network] WARNING: Multus not found, continuing anyway"
+              exit 0
+      containers:
+        - name: livekit-egress
+          image: "{{ .Values.egress.image.repository }}:{{ .Values.egress.image.tag }}"
+          imagePullPolicy: {{ .Values.egress.image.pullPolicy }}
+          env:
+            - name: EGRESS_CONFIG_FILE
+              value: /etc/livekit/egress.yaml
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          args:
+            - --config
+            - /etc/livekit/egress.yaml
+          volumeMounts:
+            - name: config
+              mountPath: /etc/livekit
+              readOnly: true
+          resources:
+            {{- toYaml .Values.egress.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          livenessProbe:
+            exec:
+              command: [sh, -c, "pgrep -x livekit-egress > /dev/null"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "livekit.fullname" . }}-egress
+{{- end }}
